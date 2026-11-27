@@ -60,13 +60,13 @@ It checks that `main.ts` serves the completed LMS application rather than a heal
    - `<origin>/reset-password` for recovery.
 5. Leave email confirmation enabled. Configure custom SMTP for reliable delivery outside a small test environment.
 
-`GET /functions/v1/make-server-6593f319/health` must return:
+After deploying the current source, `GET /functions/v1/make-server-6593f319/health` must return:
 
 ```json
-{ "status": "ok", "version": "2.1.0", "authentication": true }
+{ "status": "ok", "version": "2.2.0", "authentication": true, "capabilities": ["assessment-management-v1", "student-notifications-v1", "course-archive-v1"] }
 ```
 
-An unversioned `{ "status": "ok" }` is the health-only scaffold, and `2.0.0` is a stale build missing the instructor, sample-course and assessment routes. `/auth/me` should return `401` without a valid user token, not `404`.
+An unversioned `{ "status": "ok" }` is the health-only scaffold. API `2.1.0` has assessment management and student notifications but is older than the current archive/idempotency/role-hardening source. `/auth/me` should return `401` without a valid user token, not `404`.
 
 The function gateway uses the public key. Requests send the user's token in `X-Access-Token`; the application verifies it using `auth.getUser`. `verify_jwt = false` does **not** remove application authentication.
 
@@ -104,7 +104,14 @@ Applying this file remains pending explicit confirmation. No database changes we
 
 The frontend's URL construction, Supabase function slug, Hono prefix `/make-server-6593f319`, and CLI entrypoint configuration agree. Do not add the slug twice or redirect API calls to the frontend.
 
-At the latest investigation:
+At the latest read-only audit, live health returned API `2.1.0` with
+`assessment-management-v1` and `student-notifications-v1`; missing/invalid
+sessions were rejected and CORS allowed `X-Access-Token`. The source is now
+API `2.2.0`, so the new archive, message-idempotency, current-name resolution,
+and stricter role boundaries require a separately authorized Edge Function
+deployment. No signed-in live account workflow was tested.
+
+Earlier investigation history:
 
 - `GET /health` with the public key returned HTTP 200 with the old unversioned `{ "status": "ok" }`.
 - `GET /auth/me` returned HTTP 404 with either the public key alone or an invalid user token.
@@ -176,10 +183,11 @@ No new table, SQL migration, security-policy change, seed, or backfill is requir
 
 The updated existing Edge Function must be deployed through the established
 process **only after explicit authorization** before these additions work live.
-During implementation, the read-only baseline live checks passed for API 2.1.0
-(health, missing/invalid-session rejection, and CORS), but live health did not
-advertise `assessment-management-v1`. No signed-in live account or database
-records were available for inspection.
+At the current audit baseline, live API 2.1.0 advertises
+`assessment-management-v1` and `student-notifications-v1`; unauthenticated
+rejection and CORS checks pass. It does not advertise the new
+`course-archive-v1` capability. No signed-in live account or database records
+were available for inspection.
 No frontend fallback claims that local-only publishing, grading, or submissions
 succeeded. Existing untimed student quizzes keep their original real-server
 submission workflow when the health endpoint does not advertise the capability;
@@ -197,9 +205,79 @@ or migration change. The server verifies enrollment and student ownership before
 returning or marking any item. Health advertises `student-notifications-v1` when
 the deployed function supports this contract.
 
+## API 2.2.0 production-readiness changes (source implementation; not deployed automatically)
+
+- Student-only enrollment, submission, and quiz-attempt mutations now enforce the
+  server-owned profile role. An instructor query parameter can no longer select a
+  student workspace.
+- Course archive is reversible and non-destructive. It unpublishes the course and
+  hides it from students while preserving lessons, enrollments, progress,
+  submissions, attempts, grades, and assessment records. Restore returns a draft.
+- Course, instructor, and student names are resolved from current records in API
+  responses, avoiding stale cross-panel labels without rewriting historical data.
+- Instructor announcements accept an instructor-scoped client request ID so a
+  retried send returns the original saved message instead of creating a duplicate.
+- Legacy assignment notifications prefer the course creation time over a future
+  due date when no assessment publish timestamp exists.
+
+These changes require deploying the existing Edge Function and republishing the
+frontend. Neither action is automatic. They require no SQL, new table, policy
+change, seed, reset, or backfill.
+
+### Safe archive activation and verification
+
+The frontend is gated by `capabilities.includes("course-archive-v1")`, **not**
+an exact API version comparison. The older “Deploy API 2.2.0” tooltip referred
+to the first source release with this capability. The live audit still returned
+API 2.1.0 without archive support, so this safeguard must remain.
+
+Both instructor archive controls share the same authenticated operation:
+`PUT /courses/:id` with `{ "archived": true }` or `{ "archived": false }`.
+Archive/restore updates only lifecycle metadata in the existing
+`skillverse:v2:course:<id>` KV value. Archive is idempotent and preserves its
+original timestamp; restore always returns Draft and never republishes.
+The frontend validates the response and reads `/workspace` again before
+reporting success.
+
+Deploy from the repository root using an authorized runner with the existing
+`SUPABASE_ACCESS_TOKEN` securely injected:
+
+```sh
+pnpm backend:check
+pnpm backend:deploy
+pnpm backend:verify-live
+```
+
+The exact underlying deploy command is:
+
+```sh
+pnpm dlx supabase@2.122.0 functions deploy make-server-6593f319 --project-ref gisavxdkolkzulcxgmul --use-api --no-verify-jwt
+```
+
+Use the checked-in `supabase/config.toml` entrypoint
+`supabase/functions/server/main.ts`; its bundle imports `app.ts`, `store.ts`,
+and `sample-content.ts`. Do not deploy the generated health-only `index.tsx`.
+No `db push`, migration, new table, or RLS change is part of this command.
+Deploying the current function also includes other pending source fixes.
+
+Authentication uses `X-Access-Token` verified by `auth.getUser`; the course
+mutation then enforces instructor role and matching `instructorId`. Storage
+uses the server-only service-role client on `kv_store_6593f319`. Local tests
+exercise ownership and storage-error handling, but do not establish live
+table grants, service-key configuration, or RLS correctness. If authenticated
+writes fail after deployment, inspect the function logs and the existing
+read-only SQL inspection queries above; do not apply the pending migration
+without separate approval.
+
+After deployment, refresh the instructor workspace to recheck capabilities.
+With a real instructor account: archive an owned course, reload and verify
+Archived persists, confirm lessons/enrollments remain, restore, and reload to
+verify Draft. Confirm a student and another instructor cannot mutate it.
+Republish the frontend separately for shared handling/read-back verification.
+
 ## Sample courses
 
 - `POST /seed/sample-courses` (instructor only) writes three published courses (JavaScript Fundamentals, SQL and Database Essentials, Data Structures and Algorithms with JavaScript) with 3 modules, 6 lessons, one quiz and one assignment each. Content lives in `supabase/functions/server/sample-content.ts`.
 - IDs are fixed (`sample-<slug>`), inserts never overwrite, so repeating the call cannot reset enrollments or progress. The calling instructor owns the courses and can edit, unpublish or delete-by-unpublishing them.
-- Instructors trigger it with **Load sample courses** on the Instructor dashboard. It needs the redeployed function (`pnpm backend:deploy`). No SQL or schema change is required: records are rows in the existing `kv_store_6593f319` table.
+- The normal Instructor Dashboard does not expose a sample-course button. The existing route and any existing sample records are retained for backwards compatibility. No SQL or schema change is required: records are rows in the existing `kv_store_6593f319` table.
 - Added routes: `GET /courses/:id/assessments`, `PUT /assignments/:id`, `PUT /quizzes/:id`; `PUT /courses/:id` now also edits title, description, category, difficulty, duration and thumbnail.

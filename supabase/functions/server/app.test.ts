@@ -12,8 +12,8 @@ function setup() {
       if (records.has(key)) return false;
       records.set(key, structuredClone(value)); return true;
     },
-    advance: async (key, expected, value) => {
-      if (records.get(key)?.completed !== expected) return false;
+    advance: async (key, expected, value, removedAt) => {
+      if (records.get(key)?.completed !== expected || records.get(key)?.removedAt !== removedAt) return false;
       records.set(key, structuredClone(value)); return true;
     },
     updateAttempt: async (key, revision, value) => {
@@ -57,7 +57,7 @@ function setup() {
 
 Deno.test("health is public; protected APIs require a verified session", async () => {
   const { request } = setup();
-  equal((await request("/health", "")).data.version, "2.1.0");
+  equal((await request("/health", "")).data.version, "2.2.0");
   for (const path of ["/auth/me", "/workspace", "/enrollments", "/assignments", "/quizzes", "/messages"]) {
     equal((await request(path, "")).status, 401);
     equal((await request(path, "invalid")).status, 401);
@@ -104,7 +104,88 @@ Deno.test("enrollments persist per account and lesson progress must be sequentia
   equal((await request("/enrollments", "student")).data[0].completed, 1);
   equal((await request("/enrollments", "other-student")).data.length, 0);
   equal((await request("/workspace", "teacher")).data.students[0].progress, 50);
-  equal((await request("/workspace?view=learning", "other-teacher")).data.courses.length, 1);
+  equal((await request("/workspace?view=learning", "other-teacher")).data.courses.length, 0);
+});
+
+Deno.test("student mutations reject instructors even when they own or are enrolled in a course", async () => {
+  const { request, course, records } = setup();
+  const id = await course();
+  records.set(`skillverse:v2:enrollment:other-teacher:${id}`, {
+    courseId: id, studentId: "other-teacher", student: "other-teacher", completed: 0, updatedAt: new Date().toISOString(),
+  });
+  const assignment = await request("/assignments", "teacher", "POST", { courseId: id, title: "Student only", dueDate: "2030-01-01" });
+  const quiz = await request("/quizzes", "teacher", "POST", { courseId: id, title: "Student only", questions: [{ q: "Q", options: ["A", "B"], answer: 1 }] });
+  equal((await request("/enrollments", "other-teacher")).status, 403);
+  equal((await request(`/enrollments/${id}`, "other-teacher", "PUT", { completed: 0 })).status, 403);
+  equal((await request(`/assignments/${assignment.data.id}/submit`, "other-teacher", "POST", { content: "No" })).status, 403);
+  equal((await request(`/quizzes/${quiz.data.id}/start`, "other-teacher", "POST", {})).status, 403);
+  equal((await request(`/quizzes/${quiz.data.id}/attempts`, "other-teacher", "POST", { answers: [1] })).status, 403);
+});
+
+Deno.test("course removal is private, durable, non-destructive, and re-enrollment resumes progress", async () => {
+  const { request, course, records } = setup();
+  const id = await course();
+  for (const user of ["student", "other-student"]) await request(`/enrollments/${id}`, user, "PUT", { completed: 0 });
+  await request(`/enrollments/${id}`, "student", "PUT", { completed: 1 });
+  const assignment = (await request("/assignments", "teacher", "POST", { courseId: id, title: "Preserved", dueDate: "2030-01-01" })).data;
+  const submission = (await request(`/assignments/${assignment.id}/submit`, "student", "POST", { content: "Keep this" })).data;
+  await request(`/submissions/${submission.id}`, "teacher", "PUT", { score: 90 });
+  const quiz = (await request("/quizzes", "teacher", "POST", { courseId: id, title: "Preserved", questions: [{ q: "Q", options: ["A", "B"], answer: 1 }] })).data;
+  await request(`/quizzes/${quiz.id}/attempts`, "student", "POST", { answers: [1] });
+  equal((await request(`/enrollments/${id}`, "", "PUT", { action: "remove" })).status, 401);
+  equal((await request(`/enrollments/${id}`, "teacher", "PUT", { action: "remove" })).status, 403);
+  equal((await request(`/enrollments/${id}`, "student", "PUT", { action: "remove", studentId: "other-student" })).status, 200);
+  equal((await request("/enrollments", "student")).data.length, 0);
+  equal((await request("/enrollments", "other-student")).data.length, 1);
+  equal((await request(`/courses/${id}/lessons`, "student")).status, 403);
+  equal((await request("/assignments", "student")).data.length, 0);
+  equal((await request("/quizzes", "student")).data.length, 0);
+  equal((await request(`/enrollments/${id}`, "student", "PUT", { completed: 2 })).status, 403);
+  equal(records.get(`skillverse:v2:submission:${submission.id}`).score, 90);
+  equal((await request("/instructor/assessments", "teacher")).data.attempts.length, 1);
+  equal((await request("/workspace", "teacher")).data.students.length, 2);
+  const restored = await request(`/enrollments/${id}`, "student", "PUT", { action: "enroll", completed: 0 });
+  equal(restored.data.completed, 1);
+  equal(restored.data.removedAt, undefined);
+  equal((await request("/quizzes", "student")).data[0].bestScore, 100);
+});
+
+Deno.test("late progress writes cannot restore a removed enrollment or overwrite its completion", async () => {
+  const { request, course, store, records } = setup();
+  const id = await course();
+  await request(`/enrollments/${id}`, "student", "PUT", { completed: 0 });
+  const key = `skillverse:v2:enrollment:student:${id}`;
+  const beforeRemoval = structuredClone(records.get(key));
+  await request(`/enrollments/${id}`, "student", "PUT", { action: "remove" });
+  equal(await store.advance(key, 0, { ...beforeRemoval, completed: 1 }), false);
+  equal(records.get(key).completed, 0);
+  equal(typeof records.get(key).removedAt, "string");
+});
+
+Deno.test("notification dismissal and bulk management persist only for the authenticated student", async () => {
+  const { request, course, records } = setup();
+  const id = await course();
+  for (const user of ["student", "other-student"]) await request(`/enrollments/${id}`, user, "PUT", { completed: 0 });
+  const message = (await request("/messages", "teacher", "POST", { audience: id, body: "Keep original message" })).data;
+  const assignment = (await request("/assignments", "teacher", "POST", { courseId: id, title: "Work", dueDate: "2030-01-01" })).data;
+  const submission = (await request(`/assignments/${assignment.id}/submit`, "student", "POST", { content: "Private" })).data;
+  await request(`/submissions/${submission.id}`, "teacher", "PUT", { score: 80 });
+  equal((await request("/notifications/manage", "teacher", "PUT", { action: "clear" })).status, 403);
+  equal((await request("/notifications/manage", "", "PUT", { action: "read" })).status, 401);
+  equal((await request(`/notifications/grade/${encodeURIComponent(submission.id)}`, "other-student", "PUT", { action: "dismiss" })).status, 404);
+  equal((await request("/notifications/manage", "student", "PUT", { action: "read" })).data.affected.length, 3);
+  equal((await request("/notifications", "student")).data.every((item: any) => item.read), true);
+  equal((await request("/notifications", "other-student")).data.every((item: any) => !item.read), true);
+  await request(`/notifications/announcement/${encodeURIComponent(message.id)}`, "student", "PUT", { action: "dismiss" });
+  equal((await request("/notifications", "student")).data.length, 2);
+  equal((await request("/notifications", "other-student")).data.length, 2);
+  await request("/notifications/manage", "student", "PUT", { action: "clear", studentId: "other-student" });
+  equal((await request("/notifications", "student")).data.length, 0);
+  equal((await request("/notifications", "other-student")).data.length, 2);
+  equal(records.get(`skillverse:v2:message:${message.id}`).body, "Keep original message");
+  equal(records.get(`skillverse:v2:submission:${submission.id}`).score, 80);
+  await request("/assignments", "teacher", "POST", { courseId: id, title: "New update", dueDate: "2030-01-02" });
+  equal((await request("/notifications", "student")).data.length, 1);
 });
 
 Deno.test("assignments and grading are durable and visible only to the learner and course owner", async () => {
@@ -152,17 +233,57 @@ Deno.test("quiz answers stay on the server and the server calculates saved score
 Deno.test("announcements are limited to the instructor's learners and read status is per user", async () => {
   const { request, course } = setup();
   const id = await course();
-  const message = await request("/messages", "teacher", "POST", { audience: "all", body: "Class update" });
-  equal(message.status, 201);
-  equal((await request("/messages", "student")).data.length, 0);
+  equal((await request("/messages", "teacher", "POST", { audience: "all", body: "Nobody yet" })).status, 400);
   await request(`/enrollments/${id}`, "student", "PUT", { completed: 0 });
   await request(`/enrollments/${id}`, "other-student", "PUT", { completed: 0 });
+  const message = await request("/messages", "teacher", "POST", { audience: "all", body: "Class update" });
+  equal(message.status, 201);
+  equal(message.data.recipientCount, 2);
+  equal(message.data.recipientIds.sort(), ["other-student", "student"]);
   equal((await request("/messages", "student")).data[0].read, false);
   equal((await request(`/messages/${message.data.id}`, "student", "PUT", {})).status, 200);
   equal((await request("/messages", "student")).data[0].read, true);
   equal((await request("/messages", "other-student")).data[0].read, false);
   equal((await request(`/messages/${message.data.id}`, "other-teacher", "PUT", {})).status, 404);
   equal((await request("/messages", "student", "POST", { audience: "all", body: "Forbidden" })).status, 403);
+});
+
+Deno.test("message recipients are snapshotted from enrolled students and never include instructors", async () => {
+  const { request, course, records } = setup();
+  const id = await course();
+  await request(`/enrollments/${id}`, "student", "PUT", { completed: 0 });
+  // An instructor enrollment record must never make an instructor a recipient.
+  records.set(`skillverse:v2:enrollment:other-teacher:${id}`, {
+    courseId: id, studentId: "other-teacher", student: "other-teacher", completed: 0, updatedAt: new Date().toISOString(),
+  });
+  const sent = await request("/messages", "teacher", "POST", { audience: "all", body: "Snapshot delivery" });
+  equal([sent.status, sent.data.recipientCount, sent.data.recipientIds], [201, 1, ["student"]]);
+  // Enrolling after delivery does not expose a historical private inbox item.
+  await request(`/enrollments/${id}`, "other-student", "PUT", { completed: 0 });
+  equal((await request("/messages", "student")).data[0].body, "Snapshot delivery");
+  equal((await request("/messages", "other-student")).data.length, 0);
+  equal((await request("/messages", "other-teacher")).data.length, 0);
+});
+
+Deno.test("announcement request IDs are idempotent and scoped to the instructor", async () => {
+  const { request, course } = setup();
+  const id = await course();
+  await request(`/enrollments/${id}`, "student", "PUT", { completed: 0 });
+  const body = { audience: id, body: "Send this once", clientRequestId: "request_12345678" };
+  const [first, retry] = await Promise.all([
+    request("/messages", "teacher", "POST", body),
+    request("/messages", "teacher", "POST", body),
+  ]);
+  equal([first.status, retry.status].sort(), [200, 201]);
+  equal(first.data.id, retry.data.id);
+  equal((await request("/messages", "student")).data.length, 1);
+  const other = await request("/courses", "other-teacher", "POST", { name: "Other", lessons: 1 });
+  await request(`/courses/${other.data.id}/lessons`, "other-teacher", "PUT", { lessons: [{ title: "Lesson", content: "Content" }] });
+  await request(`/courses/${other.data.id}`, "other-teacher", "PUT", { status: "Published" });
+  await request(`/enrollments/${other.data.id}`, "other-student", "PUT", { completed: 0 });
+  const otherMessage = await request("/messages", "other-teacher", "POST", { ...body, audience: other.data.id });
+  equal(otherMessage.status, 201);
+  equal(otherMessage.data.id === first.data.id, false);
 });
 
 Deno.test("student notifications combine announcements, assignments, and private grades with per-user read state", async () => {
@@ -295,6 +416,91 @@ Deno.test("instructors edit course details and assessments; students and other i
   equal((await request(`/quizzes/${id}-quiz`, "other-teacher", "PUT", { title: "x", questions })).status, 403);
   equal((await request(`/quizzes/${id}-quiz`, "teacher", "PUT", { title: "x", questions: [{ q: "q", options: ["a"], answer: 0 }] })).status, 400);
   equal((await request(`/courses/${id}/assessments`, "teacher")).data.quizzes[0].title, "Short quiz");
+});
+
+Deno.test("course difficulty accepts, persists, and returns every supported value", async () => {
+  const { request } = setup();
+  const created = await request("/courses", "teacher", "POST", { name: "Difficulty test", lessons: 1, difficulty: "Beginner" });
+  equal(created.data.difficulty, "Beginner");
+  for (const difficulty of ["Beginner", "Intermediate", "Advanced"]) {
+    const saved = await request(`/courses/${created.data.id}`, "teacher", "PUT", { difficulty });
+    equal(saved.data.difficulty, difficulty);
+    const reopened = (await request("/workspace", "teacher")).data.courses.find((course: any) => course.id === created.data.id);
+    equal(reopened.difficulty, difficulty);
+  }
+  equal((await request(`/courses/${created.data.id}`, "teacher", "PUT", { difficulty: "" })).data.difficulty, "");
+});
+
+Deno.test("course archive is reversible, owner-only, hidden from students, and preserves learner records", async () => {
+  const { request, course, records } = setup();
+  const id = await course();
+  await request(`/enrollments/${id}`, "student", "PUT", { completed: 0 });
+  const assignment = await request("/assignments", "teacher", "POST", { courseId: id, title: "Archive work", dueDate: "2030-01-01" });
+  const submission = await request(`/assignments/${assignment.data.id}/submit`, "student", "POST", { content: "Keep me" });
+  equal((await request(`/courses/${id}`, "other-teacher", "PUT", { archived: true })).status, 403);
+  const archived = await request(`/courses/${id}`, "teacher", "PUT", { archived: true });
+  equal([archived.status, archived.data.status, typeof archived.data.archivedAt], [200, "Draft", "string"]);
+  equal((await request("/workspace?view=learning", "student")).data.courses.length, 0);
+  equal((await request("/notifications", "student")).data.some((item: any) => item.type === "assignment"), false);
+  equal((await request(`/courses/${id}/lessons`, "student")).status, 403);
+  equal((await request(`/enrollments/${id}`, "student", "PUT", { completed: 1 })).status, 404);
+  equal((await request(`/assignments/${assignment.data.id}`, "teacher", "PUT", { title: "Blocked" })).status, 409);
+  equal(records.get(`skillverse:v2:submission:${submission.data.id}`).content, "Keep me");
+  equal((await request("/workspace", "teacher")).data.courses[0].archivedAt, archived.data.archivedAt);
+  const restored = await request(`/courses/${id}`, "teacher", "PUT", { archived: false });
+  equal([restored.data.status, restored.data.archivedAt], ["Draft", undefined]);
+  equal((await request(`/courses/${id}`, "teacher", "PUT", { status: "Published" })).status, 200);
+  equal((await request("/workspace?view=learning", "student")).data.courses.length, 1);
+});
+
+Deno.test("archive changes only course lifecycle metadata and is durable and idempotent", async () => {
+  const { request, course, records } = setup();
+  const id = await course();
+  await request(`/enrollments/${id}`, "student", "PUT", { completed: 0 });
+  await request(`/enrollments/${id}`, "student", "PUT", { completed: 1 });
+  const before = new Map([...records].map(([key, value]) => [key, structuredClone(value)]));
+  const first = await request(`/courses/${id}`, "teacher", "PUT", { archived: true });
+  const retry = await request(`/courses/${id}`, "teacher", "PUT", { archived: true });
+  equal(first.data.archivedAt, retry.data.archivedAt);
+  equal((await request("/workspace", "teacher")).data.courses[0].archivedAt, first.data.archivedAt);
+  equal((await request(`/courses/${id}/lessons`, "teacher")).status, 200);
+  for (const [key, value] of before) if (key !== `skillverse:v2:course:${id}`) equal(records.get(key), value);
+  equal((await request(`/courses/${id}`, "teacher", "PUT", { archived: false, status: "Published" })).status, 400);
+  equal((await request(`/courses/${id}`, "teacher", "PUT", { status: "Published" })).status, 409);
+  await request(`/courses/${id}`, "teacher", "PUT", { archived: false });
+  equal(records.get(`skillverse:v2:course:${id}`), { ...before.get(`skillverse:v2:course:${id}`), status: "Draft" });
+  equal(records.size, before.size);
+});
+
+Deno.test("archive and restore enforce authentication and ownership and report storage failures", async () => {
+  const { request, course, store, records } = setup();
+  const id = await course();
+  for (const archived of [true, false]) {
+    equal((await request(`/courses/${id}`, "", "PUT", { archived })).status, 401);
+    equal((await request(`/courses/${id}`, "student", "PUT", { archived })).status, 403);
+    equal((await request(`/courses/${id}`, "other-teacher", "PUT", { archived })).status, 403);
+  }
+  const before = structuredClone(records.get(`skillverse:v2:course:${id}`));
+  store.set = () => Promise.reject(new Error("Permission denied"));
+  equal((await request(`/courses/${id}`, "teacher", "PUT", { archived: true })).status, 500);
+  equal(records.get(`skillverse:v2:course:${id}`), before);
+});
+
+Deno.test("renamed courses and profiles are resolved consistently without rewriting historical records", async () => {
+  const { request, course, records } = setup();
+  const id = await course();
+  await request(`/enrollments/${id}`, "student", "PUT", { completed: 0 });
+  const assignment = await request("/assignments", "teacher", "POST", { courseId: id, title: "Names", dueDate: "2030-01-01" });
+  await request(`/assignments/${assignment.data.id}/submit`, "student", "POST", { content: "Work" });
+  await request("/auth/me", "teacher", "PUT", { name: "Current Instructor" });
+  await request("/auth/me", "student", "PUT", { name: "Current Student" });
+  await request(`/courses/${id}`, "teacher", "PUT", { name: "Current Course" });
+  const learner = await request("/workspace?view=learning", "student");
+  equal([learner.data.courses[0].name, learner.data.courses[0].instructor], ["Current Course", "Current Instructor"]);
+  equal((await request("/assignments", "student")).data[0].course, "Current Course");
+  const teaching = await request("/workspace", "teacher");
+  equal([teaching.data.students[0].name, teaching.data.submissions[0].course], ["Current Student", "Current Course"]);
+  equal(records.get(`skillverse:v2:assignment:${assignment.data.id}`).course === "Current Course", false);
 });
 
 Deno.test("assignment workflow: draft, publish, enrolled submission, marks, feedback, and existing grading queue", async () => {

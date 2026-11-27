@@ -97,6 +97,7 @@ export default function InstructorAssessments({ kind }: { kind: 'assignments' | 
   }, [kind])
 
   const allItems: Assessment[] = assignmentMode ? workspace.assignments : workspace.quizzes
+  const activeCourses = courses.filter(course => !course.archivedAt)
   const visible = allItems.filter(item =>
     (!courseFilter || item.courseId === courseFilter) && (!statusFilter || publication(item) === statusFilter) &&
     `${item.title} ${item.course}`.toLowerCase().includes(query.toLowerCase()))
@@ -170,7 +171,7 @@ export default function InstructorAssessments({ kind }: { kind: 'assignments' | 
   return <main className="sv-page">
     <div className="sv-page-header">
       <div><p className="sv-eyebrow">Instructor workspace · Assessments</p><h1 className="sv-title">{title}</h1><p className="sv-subtitle">{assignmentMode ? 'Set meaningful work. Review submissions and give feedback.' : 'Build course quizzes and follow every learner’s results.'}</p></div>
-      <div className="flex flex-wrap gap-2"><button className="sv-btn-secondary" disabled={loading || busy} onClick={() => void load()}>Refresh</button><button className="sv-button" disabled={!loaded || loading || busy || !courses.length} onClick={() => openEditor()}>Create {singular}</button></div>
+      <div className="flex flex-wrap gap-2"><button className="sv-btn-secondary" disabled={loading || busy} onClick={() => void load()}>Refresh</button><button className="sv-button" disabled={!loaded || loading || busy || !activeCourses.length} onClick={() => openEditor()}>Create {singular}</button></div>
     </div>
     {!editorOpen && !detail && alerts}
     {loading && <p role="status" className="sv-state">Loading your {kind} and saved results…</p>}
@@ -195,9 +196,9 @@ export default function InstructorAssessments({ kind }: { kind: 'assignments' | 
               <td className="col-span-full min-w-0 p-4 align-top"><p className="break-words font-semibold text-sv-ink [overflow-wrap:anywhere]">{item.title}</p><p className="sv-meta mt-1 break-words">{courses.find(course => course.id === item.courseId)?.name ?? item.course}</p></td>
               <td className="p-4 align-top text-sv-muted"><span className="sv-meta mb-1 block xl:sr-only">{assignmentMode ? 'Deadline' : 'Duration'}</span>{'dueDate' in item ? dateTime(item.dueDate) : item.duration ? `${item.duration} min` : 'Untimed'}</td>
               <td className="p-4 align-top"><span className="sv-meta mb-1 block xl:sr-only">Maximum marks</span>{item.maxMarks ?? ('questions' in item ? item.questions.reduce((sum, question) => sum + (question.marks ?? 1), 0) : 100)}</td>
-              <td className="p-4 align-top"><span className={`sv-badge ${publication(item) === 'Published' ? 'sv-badge-success' : 'sv-badge-neutral'}`}>{publication(item)}</span>{courses.find(course => course.id === item.courseId)?.status === 'Draft' && <p className="sv-meta mt-2">Course is draft · not visible to students</p>}</td>
+              <td className="p-4 align-top"><span className={`sv-badge ${publication(item) === 'Published' ? 'sv-badge-success' : 'sv-badge-neutral'}`}>{publication(item)}</span>{courses.find(course => course.id === item.courseId)?.archivedAt ? <p className="sv-meta mt-2">Course is archived · records preserved</p> : courses.find(course => course.id === item.courseId)?.status === 'Draft' && <p className="sv-meta mt-2">Course is draft · not visible to students</p>}</td>
               <td className="p-4 align-top"><span className="sv-meta mb-1 block xl:sr-only">{assignmentMode ? 'Submissions' : 'Attempts'}</span>{responses(item.id)}</td>
-              <td className="col-span-full p-4 align-top"><div className="flex flex-wrap gap-2"><button className="sv-btn-secondary" disabled={busy || loading || legacyApi} title={legacyApi ? 'Editing existing assessments requires server API 2.1.0' : undefined} onClick={() => openEditor(item)}>Edit</button><button className="sv-link" disabled={busy || loading} onClick={() => { setDetail(item); setGrading(null); setError(''); setNotice('') }}>{assignmentMode ? 'View submissions' : 'View results'}</button></div></td>
+              <td className="col-span-full p-4 align-top"><div className="flex flex-wrap gap-2"><button className="sv-btn-secondary" disabled={busy || loading || legacyApi || !!courses.find(course => course.id === item.courseId)?.archivedAt} title={legacyApi ? 'Editing existing assessments requires server API 2.1.0' : courses.find(course => course.id === item.courseId)?.archivedAt ? 'Restore the course before editing assessments' : undefined} onClick={() => openEditor(item)}>Edit</button><button className="sv-link" disabled={busy || loading} onClick={() => { setDetail(item); setGrading(null); setError(''); setNotice('') }}>{assignmentMode ? 'View submissions' : 'View results'}</button></div></td>
             </tr>)}</tbody>
           </table>}
       </section>
@@ -210,7 +211,7 @@ export default function InstructorAssessments({ kind }: { kind: 'assignments' | 
       <form key={editing?.id ?? 'new'} onSubmit={event => void saveAssessment(event)} className="space-y-5">
         <fieldset disabled={busy} className="min-w-0 space-y-5">
           <div className="grid gap-4 sm:grid-cols-2">
-            <label className="sv-label">Course<select name="courseId" className="sv-field mt-1" defaultValue={editing?.courseId ?? courseFilter} disabled={!!editing} required><option value="">Select your course</option>{courses.map(course => <option value={course.id} key={course.id}>{course.name}{course.status === 'Draft' ? ' (Draft)' : ''}</option>)}</select></label>
+            <label className="sv-label">Course<select name="courseId" className="sv-field mt-1" defaultValue={editing?.courseId ?? courseFilter} disabled={!!editing} required><option value="">Select your course</option>{activeCourses.map(course => <option value={course.id} key={course.id}>{course.name}{course.status === 'Draft' ? ' (Draft)' : ''}</option>)}</select></label>
             <label className="sv-label">Title<input name="title" className="sv-field mt-1" defaultValue={editing?.title} maxLength={160} required autoFocus /></label>
           </div>
           <label className="sv-label">Description<textarea name="description" className="sv-field mt-1" defaultValue={editing?.description} rows={3} maxLength={8000} placeholder="Explain the assessment’s purpose and learning outcomes." /></label>

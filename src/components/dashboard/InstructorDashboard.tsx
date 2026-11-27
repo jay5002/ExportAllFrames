@@ -1,5 +1,6 @@
 import { type FormEvent, type ReactNode, useEffect, useMemo, useState } from 'react'
 import { backend } from '../../lib/backend'
+import { persistCourseArchive } from '../../lib/courseArchive'
 import { useNavigate } from 'react-router-dom'
 import { blueTheme } from './theme'
 import CurriculumEditor from './CurriculumEditor'
@@ -24,7 +25,9 @@ interface Course {
   difficulty?: string
   duration?: string
   thumbnail?: string
+  archivedAt?: string
 }
+type Difficulty = '' | 'Beginner' | 'Intermediate' | 'Advanced'
 
 interface Submission {
   feedback?: string
@@ -95,12 +98,12 @@ const fieldStyle = {
   minHeight: 40, padding: '9px 12px', fontSize: 14, color: t.sectionText, outline: 'none',
 }
 
-function DetailFields({ course }: { course?: Course }) {
+function DetailFields({ course, difficulty, onDifficultyChange }: { course?: Course; difficulty: Difficulty; onDifficultyChange: (value: Difficulty) => void }) {
   const label = { fontSize: 13, fontWeight: 600, color: t.sectionText }
   return <>
     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 16 }}>
       <label style={label}>Category<input name="category" maxLength={60} defaultValue={course?.category} placeholder="e.g. Programming" style={{ ...fieldStyle, marginTop: 6 }} /></label>
-      <label style={label}>Difficulty<select name="difficulty" defaultValue={course?.difficulty ?? ''} style={{ ...fieldStyle, marginTop: 6 }}><option value="">Not set</option><option>Beginner</option><option>Intermediate</option><option>Advanced</option></select></label>
+      <label style={label}>Difficulty<select name="difficulty" value={difficulty} onChange={event => onDifficultyChange(event.target.value as Difficulty)} style={{ ...fieldStyle, marginTop: 6 }}><option value="">Not set</option><option value="Beginner">Beginner</option><option value="Intermediate">Intermediate</option><option value="Advanced">Advanced</option></select></label>
       <label style={label}>Estimated duration<input name="duration" maxLength={40} defaultValue={course?.duration} placeholder="e.g. 6 hours" style={{ ...fieldStyle, marginTop: 6 }} /></label>
       <label style={label}>Thumbnail URL<input name="thumbnail" type="url" defaultValue={course?.thumbnail} placeholder="https://…" style={{ ...fieldStyle, marginTop: 6 }} /></label>
     </div>
@@ -124,23 +127,31 @@ export default function InstructorDashboard({ view = 'overview' }: InstructorDas
   const [selectedSubmission, setSelectedSubmission] = useState<Submission | null>(null)
   const [selectedName, setSelectedName] = useState('')
   const [selectedId, setSelectedId] = useState('')
+  const [courseDifficulty, setCourseDifficulty] = useState<Difficulty>('')
   const [grade, setGrade] = useState('')
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [connected, setConnected] = useState(false)
+  const [archiveSupported, setArchiveSupported] = useState(false)
+  const [courseMenu, setCourseMenu] = useState('')
   useEffect(() => { setQuery(searchParams.get('q') || '') }, [searchParams])
   const activity = submissions.slice(-5).reverse().map(item => ({ initials: item.initials, title: `${item.student} submitted ${item.assignment}`, time: new Date(item.submitted).toLocaleDateString(), color: t.logoColor, target: 'grading' as const }))
 
   const loadWorkspace = async () => {
     setLoading(true)
     setError('')
+    setArchiveSupported(false)
     try {
-      const data = await backend<{ courses: Course[]; submissions: Submission[]; students: Student[] }>('/workspace')
+      const [data, health] = await Promise.all([
+        backend<{ courses: Course[]; submissions: Submission[]; students: Student[] }>('/workspace'),
+        backend<{ capabilities?: string[] }>('/health', 'GET', undefined, true).catch(() => null),
+      ])
       setCourses(data.courses)
       setSubmissions(data.submissions)
       setStudents(data.students)
       setConnected(true)
+      setArchiveSupported(health?.capabilities?.includes('course-archive-v1') === true)
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : 'Unable to load workspace')
     } finally {
@@ -189,13 +200,28 @@ export default function InstructorDashboard({ view = 'overview' }: InstructorDas
     setNotice(message)
     window.setTimeout(() => setNotice(''), 2600)
   }
-
-  const loadSamples = () => void save(async () => {
-    const result = await backend<{ courses: { created: boolean }[] }>('/seed/sample-courses', 'POST')
-    await loadWorkspace()
-    const added = result.courses.filter(item => item.created).length
-    showNotice(added ? `${added} sample courses were added and published` : 'Sample courses already exist')
-  })
+  const openCreateCourse = () => {
+    setCourseDifficulty('')
+    setModal('course')
+  }
+  const openCourse = (course: Course) => {
+    setCourseMenu('')
+    setSelectedName(course.name); setSelectedId(course.id)
+    setCourseDifficulty((course.difficulty ?? '') as Difficulty)
+    setModal('course-detail')
+  }
+  const toggleArchive = (course: Course) => {
+    setCourseMenu('')
+    if (!archiveSupported) return
+    if (!course.archivedAt && !window.confirm(`Archive "${course.name}"? It will be unpublished and hidden from students. Enrollments, progress, submissions, attempts, and grades will be preserved.`)) return
+    void save(async () => {
+      setNotice('')
+      const updated = await persistCourseArchive<Course>(backend, course.id, !course.archivedAt)
+      setCourses(current => current.map(item => item.id === updated.id ? updated : item))
+      if (selectedId === updated.id) setSelectedName(updated.name)
+      showNotice(updated.archivedAt ? 'Course archived. Learner records are preserved.' : 'Course restored as a draft.')
+    })
+  }
 
   const createCourse = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -253,8 +279,8 @@ export default function InstructorDashboard({ view = 'overview' }: InstructorDas
           <p className="sv-subtitle">Teach, support, and celebrate every learner.</p>
         </div>
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-          {connected && !courses.some(course => course.id.startsWith('sample-')) && <button onClick={loadSamples} className="sv-btn-secondary">Load sample courses</button>}
-          <button onClick={() => setModal('course')} className="sv-button">+ Create course</button>
+          <button className="sv-btn-secondary" disabled={loading || saving} onClick={() => void loadWorkspace()}>Refresh workspace</button>
+          <button onClick={openCreateCourse} className="sv-button">+ Create course</button>
         </div>
       </div>
 
@@ -291,7 +317,8 @@ export default function InstructorDashboard({ view = 'overview' }: InstructorDas
           </div>
 
           {(view === 'overview' || view === 'courses') && filteredCourses.map((course) => (
-            <button key={course.id} onClick={() => { setSelectedName(course.name); setSelectedId(course.id); setModal('course-detail') }} style={{
+            <div key={course.id} className="border-b border-slate-100">
+            <button onClick={() => openCourse(course)} style={{
               width: '100%', display: 'flex', alignItems: 'center', gap: 16, padding: '14px 20px', flexWrap: 'wrap',
               border: 'none', borderBottom: `1px solid ${t.chartGrid}`, background: '#fff', cursor: 'pointer', textAlign: 'left',
             }}>
@@ -302,13 +329,21 @@ export default function InstructorDashboard({ view = 'overview' }: InstructorDas
                 <span style={{ display: 'block', fontSize: 14, fontWeight: 600, color: t.sectionText }}>{course.name}</span>
                 <span style={{ display: 'block', fontSize: 12, color: t.cardMuted, marginTop: 2 }}>{course.students} students · {course.lessons} lessons</span>
               </span>
-              <span style={{ fontSize: 12, color: t.cardMuted, minWidth: 100 }}>{course.status === 'Draft' ? `${course.lessons} lessons` : `${course.completion}% completion`}</span>
+              <span style={{ fontSize: 12, color: t.cardMuted, minWidth: 100 }}>{course.archivedAt ? 'Records preserved' : course.status === 'Draft' ? `${course.lessons} lessons` : `${course.completion}% completion`}</span>
               <span style={{
                 borderRadius: 20, padding: '2px 10px', fontSize: 12, fontWeight: 600,
-                color: course.status === 'Draft' ? '#d97706' : '#059669',
-                background: course.status === 'Draft' ? '#fffbeb' : '#ecfdf5',
-              }}>{course.status}</span>
+                color: course.archivedAt ? '#64748b' : course.status === 'Draft' ? '#d97706' : '#059669',
+                background: course.archivedAt ? '#f1f5f9' : course.status === 'Draft' ? '#fffbeb' : '#ecfdf5',
+              }}>{course.archivedAt ? 'Archived' : course.status}</span>
             </button>
+            <div className="flex flex-wrap items-center justify-end gap-2 px-5 pb-3">
+              <button type="button" className="sv-btn-ghost min-h-11 min-w-11" aria-label={`Course options: ${course.name}`} aria-expanded={courseMenu === course.id} aria-controls={`course-options-${course.id}`} onClick={() => setCourseMenu(current => current === course.id ? '' : course.id)}>•••</button>
+              {courseMenu === course.id && <div id={`course-options-${course.id}`} className="flex flex-wrap gap-2" onKeyDown={event => { if (event.key === 'Escape') { setCourseMenu(''); event.currentTarget.previousElementSibling instanceof HTMLElement && event.currentTarget.previousElementSibling.focus() } }}>
+                <button type="button" className="sv-btn-secondary min-h-11" onClick={() => openCourse(course)}>Edit course</button>
+                <button type="button" className="sv-btn-secondary min-h-11" disabled={!archiveSupported || saving} title={archiveSupported ? undefined : 'The updated server must be deployed to enable archive and restore.'} onClick={() => toggleArchive(course)}>{course.archivedAt ? 'Restore archived course' : 'Archive course'}</button>
+              </div>}
+            </div>
+            </div>
           ))}
 
           {view === 'students' && filteredStudents.map((student) => (
@@ -347,8 +382,14 @@ export default function InstructorDashboard({ view = 'overview' }: InstructorDas
             </div>
           ))}
 
-          {((view === 'students' && filteredStudents.length === 0) || (view === 'grading' && filteredSubmissions.length === 0) || ((view === 'overview' || view === 'courses') && filteredCourses.length === 0)) && (
+          {((view === 'students' && filteredStudents.length === 0) || (view === 'grading' && filteredSubmissions.length === 0)) && (
             <div style={{ padding: 48, textAlign: 'center', fontSize: 14, color: t.cardMuted }}>No matching results found.</div>
+          )}
+          {(view === 'overview' || view === 'courses') && filteredCourses.length === 0 && (
+            <div style={{ padding: 48, textAlign: 'center', fontSize: 14, color: t.cardMuted }}>
+              <p>{courses.length ? 'No courses match your search.' : 'Your teaching workspace is ready. Create your first course and add lesson content before publishing.'}</p>
+              {!courses.length && <button className="sv-button mt-4" onClick={openCreateCourse}>Create your first course</button>}
+            </div>
           )}
         </div>
 
@@ -395,7 +436,7 @@ export default function InstructorDashboard({ view = 'overview' }: InstructorDas
             <label style={{ fontSize: 13, fontWeight: 600, color: t.sectionText }}>Course title<input name="name" required autoFocus placeholder="e.g. Practical React Performance" style={{ ...fieldStyle, marginTop: 6 }} /></label>
             <label style={{ fontSize: 13, fontWeight: 600, color: t.sectionText }}>Number of lessons<input name="lessons" type="number" min="1" defaultValue="8" style={{ ...fieldStyle, marginTop: 6 }} /></label>
             <label style={{ fontSize: 13, fontWeight: 600, color: t.sectionText }}>Description<textarea name="description" rows={3} placeholder="What will learners achieve?" style={{ ...fieldStyle, marginTop: 6, resize: 'vertical' }} /></label>
-            <DetailFields />
+            <DetailFields difficulty={courseDifficulty} onDifficultyChange={setCourseDifficulty} />
             <button type="submit" className="sv-button">Create draft</button>
           </form>
         </Modal>
@@ -407,9 +448,10 @@ export default function InstructorDashboard({ view = 'overview' }: InstructorDas
             event.preventDefault()
             const data = new FormData(event.currentTarget)
             void save(async () => {
-              await backend('/messages', 'POST', { audience: data.get('audience'), body: data.get('body') })
+              const result = await backend<{ recipientCount: number }>('/messages', 'POST', { audience: data.get('audience'), body: data.get('body'), clientRequestId: crypto.randomUUID() })
+              if (!Number.isInteger(result.recipientCount) || result.recipientCount < 1) throw new Error('The server did not confirm any student recipients.')
               setModal(null)
-              showNotice('Announcement saved to the student inbox')
+              showNotice(`Message delivered to ${result.recipientCount} ${result.recipientCount === 1 ? 'student' : 'students'}`)
             })
           }} style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <label style={{ fontSize: 13, fontWeight: 600, color: t.sectionText }}>Audience<select name="audience" defaultValue="all" style={{ ...fieldStyle, marginTop: 6 }}><option value="all">All active students</option>{courses.filter((course) => course.status === 'Published').map((course) => <option key={course.id} value={course.id}>{course.name}</option>)}</select></label>
@@ -438,7 +480,7 @@ export default function InstructorDashboard({ view = 'overview' }: InstructorDas
               return student ? `${student.course} · ${student.progress}% complete · Last active: ${student.lastActive}` : 'Learner not found'
             })() : (() => {
               const course = courses.find(item => item.id === selectedId)
-              return course ? `${course.lessons} lessons · ${course.students} enrolled · ${course.status}. ${course.description ?? ''}` : 'Course not found'
+              return course ? `${course.lessons} lessons · ${course.students} enrolled · ${course.archivedAt ? 'Archived' : course.status}. ${course.description ?? ''}` : 'Course not found'
             })()}
           </div>
           {modal === 'student' && submissions.filter(item => `${item.studentId}:${item.courseId}` === selectedId).map(item => <p key={item.id} className="mt-3 text-sm">{item.assignment}: {item.status === 'Graded' ? `${item.score}/100 — ${item.feedback ?? 'No feedback yet'}` : 'Awaiting review'}</p>)}
@@ -452,21 +494,24 @@ export default function InstructorDashboard({ view = 'overview' }: InstructorDas
                 const updated = await backend<Course>(`/courses/${course.id}`, 'PUT', { name: String(data.get('name') ?? ''), description: String(data.get('description') ?? ''), ...detailsFrom(data) })
                 setCourses(current => current.map(item => item.id === updated.id ? updated : item))
                 setSelectedName(updated.name)
+                setCourseDifficulty((updated.difficulty ?? '') as Difficulty)
                 showNotice('Course details saved')
               })
             }}>
               <div style={{ fontSize: 14, fontWeight: 600, color: t.sectionText }}>Course details</div>
               <input name="name" required maxLength={160} defaultValue={course.name} aria-label="Course title" style={fieldStyle} />
               <textarea name="description" rows={3} maxLength={4000} defaultValue={course.description} aria-label="Course description" style={{ ...fieldStyle, resize: 'vertical' }} />
-              <DetailFields course={course} />
+              <DetailFields course={course} difficulty={courseDifficulty} onDifficultyChange={setCourseDifficulty} />
               <button type="submit" className="sv-btn-secondary">Save course details</button>
             </form>
           })()}
           {modal === 'course-detail' && (() => {
             const course = courses.find(item => item.id === selectedId)
-            return course?.id ? <CurriculumEditor key={course.id} courseId={course.id} count={course.lessons} /> : null
+            return course?.id ? course.archivedAt
+              ? <p className="sv-alert sv-alert-success mt-4">This course is archived. Restore it before changing lessons or assessments.</p>
+              : <CurriculumEditor key={course.id} courseId={course.id} count={course.lessons} /> : null
           })()}
-          {modal === 'course-detail' && <button className="sv-btn-secondary mt-4" onClick={() => {
+          {modal === 'course-detail' && !courses.find(item => item.id === selectedId)?.archivedAt && <button className="sv-btn-secondary mt-4" onClick={() => {
             const course = courses.find(item => item.id === selectedId)
             if (!course?.id) return
             void save(async () => {
@@ -475,6 +520,13 @@ export default function InstructorDashboard({ view = 'overview' }: InstructorDas
               showNotice(`Course ${updated.status.toLowerCase()}`)
             })
           }}>{courses.find(item => item.id === selectedId)?.status === 'Draft' ? 'Publish course' : 'Unpublish course'}</button>}
+          {modal === 'course-detail' && (() => {
+            const course = courses.find(item => item.id === selectedId)
+            if (!course) return null
+            return <div className="mt-3"><button className="sv-btn-secondary" disabled={!archiveSupported || saving} title={archiveSupported ? undefined : 'The connected server must advertise course-archive-v1 before archive or restore can run.'} onClick={() => toggleArchive(course)}>{course.archivedAt ? 'Restore course as draft' : 'Archive course'}</button>
+              {!archiveSupported && <p className="sv-meta mt-2">Safe archive is unavailable on the connected server. Deploy the existing SkillVerse Edge Function with course-archive-v1, then use Refresh workspace. No course records have been changed.</p>}
+            </div>
+          })()}
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, marginTop: 24 }}>
             <button onClick={() => { setModal(null); navigate(modal === 'student' ? '/instructor/grading' : '/instructor/courses') }} className="sv-button flex-1">
               {modal === 'student' ? 'View submissions' : 'Manage course'}

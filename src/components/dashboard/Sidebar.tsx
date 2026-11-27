@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { blueTheme } from './theme'
 import {
   DashboardIcon,
@@ -42,6 +42,7 @@ const navItems: NavItem[] = [
   { id: 'quizzes', icon: QuizzesIcon, label: 'Quizzes' },
   { id: 'progress', icon: ProgressIcon, label: 'Progress' },
   { id: 'notifications', icon: NotificationsIcon, label: 'Notifications' },
+  { id: 'profile', icon: ProfileIcon, label: 'Account settings' },
 ]
 
 interface SidebarProps {
@@ -51,6 +52,7 @@ interface SidebarProps {
   onSwitchRole?: () => void
   userName?: string
   notificationCount?: number
+  mobileOpen?: boolean
 }
 
 const instructorItems: NavItem[] = [
@@ -60,22 +62,32 @@ const instructorItems: NavItem[] = [
   { id: 'instructor-assignments', icon: AssignmentsIcon, label: 'Assignments' },
   { id: 'instructor-quizzes', icon: QuizzesIcon, label: 'Quizzes' },
   { id: 'instructor-grading', icon: AssignmentsIcon, label: 'Grading' },
+  { id: 'profile', icon: ProfileIcon, label: 'Account settings' },
 ]
 
-export default function Sidebar({ activePage, onNavigate, role = 'student', onSwitchRole, userName = 'Learner', notificationCount = 0 }: SidebarProps) {
+export default function Sidebar({ activePage, onNavigate, role = 'student', onSwitchRole, userName = 'Learner', notificationCount = 0, mobileOpen = false }: SidebarProps) {
   const t = blueTheme
   const [collapsed, setCollapsed] = useState(() => typeof window !== 'undefined' && window.innerWidth < 900)
+  const [mobile, setMobile] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-width: 640px)').matches)
   const [hoveredId, setHoveredId] = useState<PageId | null>(null)
+  useEffect(() => {
+    const query = window.matchMedia('(max-width: 640px)')
+    const update = () => setMobile(query.matches)
+    query.addEventListener('change', update)
+    return () => query.removeEventListener('change', update)
+  }, [])
   const visibleItems = role === 'instructor' ? instructorItems : navItems.map(item =>
     item.id === 'notifications' ? { ...item, badge: notificationCount || undefined } : item)
   const panelName = role === 'instructor' ? 'Instructor Panel' : 'Student Panel'
   const sectionName = role === 'instructor' ? 'TEACHING' : 'LEARNING'
   const roleName = role === 'instructor' ? 'Instructor' : 'Student'
 
-  const W = collapsed ? 72 : 240
+  const compact = !mobile && collapsed
+  const W = compact ? 72 : 240
 
   return (
     <aside
+      className={`sv-sidebar ${mobileOpen ? 'is-open' : ''}`}
       style={{
         width: W,
         minWidth: W,
@@ -93,7 +105,7 @@ export default function Sidebar({ activePage, onNavigate, role = 'student', onSw
       <div
         style={{
           height: 64,
-          padding: collapsed ? '0 8px' : '0 12px',
+          padding: compact ? '0 8px' : '0 12px',
           display: 'flex',
           alignItems: 'center',
           gap: 8,
@@ -127,8 +139,8 @@ export default function Sidebar({ activePage, onNavigate, role = 'student', onSw
           style={{
             flex: 1,
             overflow: 'hidden',
-            opacity: collapsed ? 0 : 1,
-            maxWidth: collapsed ? 0 : 200,
+            opacity: compact ? 0 : 1,
+            maxWidth: compact ? 0 : 200,
             transition: 'opacity 0.2s, max-width 0.25s cubic-bezier(.4,0,.2,1)',
             whiteSpace: 'nowrap',
           }}
@@ -142,7 +154,7 @@ export default function Sidebar({ activePage, onNavigate, role = 'student', onSw
         {/* Collapse toggle — always last in the row, never overlaps logo */}
         <button
           onClick={() => setCollapsed((v) => !v)}
-          title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          title={compact ? 'Expand sidebar' : 'Collapse sidebar'}
           style={{
             width: 24,
             height: 24,
@@ -155,7 +167,7 @@ export default function Sidebar({ activePage, onNavigate, role = 'student', onSw
             cursor: 'pointer',
             flexShrink: 0,
             padding: 0,
-            marginLeft: collapsed ? 'auto' : 0,
+            marginLeft: compact ? 'auto' : 0,
           }}
         >
           <svg
@@ -164,7 +176,7 @@ export default function Sidebar({ activePage, onNavigate, role = 'student', onSw
             viewBox="0 0 10 10"
             fill="none"
             style={{
-              transform: collapsed ? 'rotate(180deg)' : 'none',
+              transform: compact ? 'rotate(180deg)' : 'none',
               transition: 'transform 0.25s',
             }}
           >
@@ -174,7 +186,7 @@ export default function Sidebar({ activePage, onNavigate, role = 'student', onSw
       </div>
 
       {/* ── Nav section label ─────────────────────────────── */}
-      {!collapsed && (
+      {!compact && (
         <div
           style={{
             fontSize: 10,
@@ -189,7 +201,7 @@ export default function Sidebar({ activePage, onNavigate, role = 'student', onSw
       )}
 
       {/* ── Nav items ─────────────────────────────────────── */}
-      <nav style={{ flex: 1, padding: collapsed ? '12px 8px' : '8px 12px', overflowY: 'auto', overflowX: 'hidden' }}>
+      <nav style={{ flex: 1, padding: compact ? '12px 8px' : '8px 12px', overflowY: 'auto', overflowX: 'hidden' }}>
         {visibleItems.map(({ id, icon: Icon, label, badge }) => {
           const active = activePage === id
           const hovered = hoveredId === id
@@ -197,7 +209,7 @@ export default function Sidebar({ activePage, onNavigate, role = 'student', onSw
           return (
             <div key={id} style={{ position: 'relative', marginBottom: 2 }}>
               {/* Tooltip when collapsed */}
-              {collapsed && hovered && (
+              {compact && hovered && (
                 <div
                   style={{
                     position: 'absolute',
@@ -246,9 +258,9 @@ export default function Sidebar({ activePage, onNavigate, role = 'student', onSw
                 style={{
                   display: 'flex',
                   alignItems: 'center',
-                  gap: collapsed ? 0 : 10,
-                  padding: collapsed ? '10px 0' : '10px 12px',
-                  justifyContent: collapsed ? 'center' : 'flex-start',
+                  gap: compact ? 0 : 10,
+                  padding: compact ? '10px 0' : '10px 12px',
+                  justifyContent: compact ? 'center' : 'flex-start',
                   borderRadius: 10,
                   cursor: 'pointer',
                   position: 'relative',
@@ -281,7 +293,7 @@ export default function Sidebar({ activePage, onNavigate, role = 'student', onSw
                 </div>
 
                 {/* Label + badge */}
-                {!collapsed && (
+                {!compact && (
                   <>
                     <span
                       style={{
@@ -316,12 +328,12 @@ export default function Sidebar({ activePage, onNavigate, role = 'student', onSw
                 )}
 
                 {/* Badge dot when collapsed */}
-                {collapsed && badge !== undefined && (
+                {compact && badge !== undefined && (
                   <div
                     style={{
                       position: 'absolute',
                       top: 6,
-                      right: collapsed ? '18%' : 8,
+                      right: compact ? '18%' : 8,
                       width: 7,
                       height: 7,
                       borderRadius: '50%',
@@ -340,15 +352,15 @@ export default function Sidebar({ activePage, onNavigate, role = 'student', onSw
       <div
         style={{
           borderTop: '1px solid #f0f4ff',
-          padding: collapsed ? '12px 0' : '12px 14px',
+          padding: compact ? '12px 0' : '12px 14px',
           display: 'flex',
           flexDirection: 'column',
           gap: 8,
-          alignItems: collapsed ? 'center' : 'stretch',
+          alignItems: compact ? 'center' : 'stretch',
         }}
       >
         {/* Switch Role row */}
-        {!collapsed && (
+        {!compact && (
           <button
             onClick={onSwitchRole}
             style={{
@@ -388,8 +400,8 @@ export default function Sidebar({ activePage, onNavigate, role = 'student', onSw
             display: 'flex',
             alignItems: 'center',
             gap: 8,
-            padding: collapsed ? 0 : '2px 4px',
-            justifyContent: collapsed ? 'center' : 'flex-start',
+            padding: compact ? 0 : '2px 4px',
+            justifyContent: compact ? 'center' : 'flex-start',
           }}
         >
           <div
@@ -410,7 +422,7 @@ export default function Sidebar({ activePage, onNavigate, role = 'student', onSw
           >
             {userName[0]?.toUpperCase()}
           </div>
-          {!collapsed && (
+          {!compact && (
             <div style={{ flex: 1, overflow: 'hidden' }}>
               <div style={{ fontSize: 12, fontWeight: 700, color: '#1e3a8a', whiteSpace: 'nowrap' }}>
                 {userName}
@@ -418,7 +430,7 @@ export default function Sidebar({ activePage, onNavigate, role = 'student', onSw
               <div style={{ fontSize: 10, color: '#93c5fd' }}>{roleName}</div>
             </div>
           )}
-          {!collapsed && (
+          {!compact && (
             <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
               <circle cx="7" cy="4" r="1.2" fill="#93c5fd" />
               <circle cx="7" cy="7" r="1.2" fill="#93c5fd" />

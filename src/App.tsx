@@ -1,16 +1,19 @@
+import { lazy, Suspense } from 'react'
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
 import Layout from './components/dashboard/Layout'
-import DashboardHome from './components/dashboard/DashboardHome'
-import MyCourses from './components/dashboard/MyCourses'
-import VideoLessons from './components/dashboard/VideoLessons'
-import Assignments from './components/dashboard/Assignments'
-import Quizzes from './components/dashboard/Quizzes'
-import Progress from './components/dashboard/Progress'
-import Notifications from './components/dashboard/Notifications'
-import InstructorDashboard from './components/dashboard/InstructorDashboard'
-import InstructorAssessments from './components/dashboard/InstructorAssessments'
 import AuthProvider, { ProtectedRoute, StudentRoute, useAuth } from './components/auth/AuthProvider'
 import AuthPage from './components/auth/AuthPage'
+
+const DashboardHome = lazy(() => import('./components/dashboard/DashboardHome'))
+const MyCourses = lazy(() => import('./components/dashboard/MyCourses'))
+const VideoLessons = lazy(() => import('./components/dashboard/VideoLessons'))
+const Assignments = lazy(() => import('./components/dashboard/Assignments'))
+const Quizzes = lazy(() => import('./components/dashboard/Quizzes'))
+const Progress = lazy(() => import('./components/dashboard/Progress'))
+const Notifications = lazy(() => import('./components/dashboard/Notifications'))
+const InstructorDashboard = lazy(() => import('./components/dashboard/InstructorDashboard'))
+const InstructorAssessments = lazy(() => import('./components/dashboard/InstructorAssessments'))
+const ProfileSettings = lazy(() => import('./components/dashboard/ProfileSettings'))
 
 // Send each role to its own workspace for the root URL and unknown paths.
 function RoleHome() {
@@ -22,7 +25,7 @@ export default function App() {
   return (
     <BrowserRouter>
       <AuthProvider>
-      <Routes>
+      <Suspense fallback={<div className="auth-page"><p role="status">Opening SkillVerse…</p></div>}><Routes>
         <Route path="/login" element={<AuthPage key="login" />} />
         <Route path="/signup" element={<AuthPage key="signup" mode="signup" />} />
         <Route path="/forgot-password" element={<AuthPage key="forgot" mode="forgot" />} />
@@ -40,6 +43,7 @@ export default function App() {
           <Route path="analytics"     element={<Navigate to="/progress" replace />} />
           <Route path="notifications" element={<Notifications />} />
           </Route>
+          <Route path="profile" element={<ProfileSettings />} />
           <Route element={<ProtectedRoute instructor />}>
           <Route path="instructor" element={<InstructorDashboard />} />
           <Route path="instructor/courses" element={<InstructorDashboard view="courses" />} />
@@ -51,7 +55,7 @@ export default function App() {
           <Route path="*"             element={<RoleHome />} />
         </Route>
         </Route>
-      </Routes>
+      </Routes></Suspense>
       </AuthProvider>
     </BrowserRouter>
   )

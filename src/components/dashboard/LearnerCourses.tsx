@@ -16,14 +16,29 @@ export default function LearnerCourses({ lessonsOnly = false }: { lessonsOnly?: 
   const [index, setIndex] = useState(0)
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState('')
+  const [notice, setNotice] = useState('')
   useEffect(() => { setQuery(searchParams.get('q') || '') }, [searchParams])
   async function enroll(course: Course) {
     if (busy) return
     setBusy(true); setFailure('')
     try {
-      const item = await backend<Enrollment>(`/enrollments/${course.id}`, 'PUT', { completed: 0 })
+      const item = await backend<Enrollment>(`/enrollments/${course.id}`, 'PUT', { completed: 0, action: 'enroll' })
       setEnrollments(current => [...current.filter(record => record.courseId !== course.id), item])
     } catch (error) { setFailure(error instanceof Error ? error.message : 'Unable to enroll') }
+    finally { setBusy(false) }
+  }
+  async function removeCourse(course: Course) {
+    if (busy || !window.confirm(`Remove "${course.name}" from your active learning list? Your grades, submissions, quiz attempts, and completion records will be preserved. You can re-enroll to resume your progress.`)) return
+    setBusy(true); setFailure(''); setNotice('')
+    try {
+      const health = await backend<{ capabilities?: string[] }>('/health', 'GET', undefined, true)
+      if (!health.capabilities?.includes('enrollment-removal-v1')) throw new Error('Course removal requires the updated SkillVerse server. No enrollment was changed.')
+      const result = await backend<Enrollment & { removedAt?: string }>(`/enrollments/${encodeURIComponent(course.id)}`, 'PUT', { action: 'remove' })
+      if (!result.removedAt) throw new Error('The server did not confirm course removal.')
+      setEnrollments(current => current.filter(record => record.courseId !== course.id))
+      if (active?.id === course.id) setActive(null)
+      setNotice('Course removed from your active learning list. Historical records are preserved.')
+    } catch (failure) { setFailure(failure instanceof Error ? failure.message : 'Unable to remove course') }
     finally { setBusy(false) }
   }
   async function open(course: Course) {
@@ -58,6 +73,8 @@ export default function LearnerCourses({ lessonsOnly = false }: { lessonsOnly?: 
   return <main className="sv-page">
     <div className="sv-page-header"><div>{active && <p className="sv-eyebrow">{active.category || 'Course'}</p>}<h1 className="sv-title">{active?.name || (lessonsOnly ? 'Video Lessons' : 'My Courses')}</h1><p className="sv-subtitle">{active ? `${completedCount} of ${active.lessons} lessons complete` : lessonsOnly ? 'Read, watch, and keep your progress moving.' : 'Explore your next skill. Learn at your own pace.'}</p></div><button disabled={busy || loading} className="sv-btn-secondary" onClick={() => { if (active) setActive(null); else void reload() }}>{active ? 'Back to courses' : 'Refresh'}</button></div>
     {(error || failure) && <p role="alert" className="sv-alert sv-alert-error">{error || failure}</p>}
+    {notice && <p role="status" className="sv-alert sv-alert-success">{notice}</p>}
+    {!active && <p className="sv-desc">{enrollments.length} active enrolled {enrollments.length === 1 ? 'course' : 'courses'}</p>}
     {(loading || busy) && <p role="status" className="sv-state">{busy ? 'Saving or opening course…' : 'Loading your courses…'}</p>}
     {active && selected ? <div className="sv-lesson-layout">
       <nav aria-label="Course lessons" className="sv-card sv-lesson-nav">{lessons.map((lesson, i) => <div key={lesson.id}>
@@ -87,6 +104,7 @@ export default function LearnerCourses({ lessonsOnly = false }: { lessonsOnly?: 
             <div className="mt-auto flex flex-col gap-4 pt-1">
               <div className={saved ? '' : 'invisible'} aria-hidden={!saved}><div className="sv-meta mb-2 flex justify-between"><span>{saved?.completed || 0}/{course.lessons} lessons</span><span className="font-semibold text-blue-700">{percent}%</span></div><progress aria-label={`${course.name} completion`} className="sv-progress" value={saved?.completed || 0} max={course.lessons} /></div>
               <button disabled={busy || loading} className="sv-button w-full" onClick={() => void (saved ? open(course) : enroll(course))}>{saved ? percent === 100 ? 'Review course' : 'Continue learning' : 'Enroll in course'}</button>
+              {saved && <button disabled={busy || loading} className="sv-btn-ghost min-h-11 w-full" onClick={() => void removeCourse(course)}>Remove course</button>}
             </div>
           </div>
         </article>

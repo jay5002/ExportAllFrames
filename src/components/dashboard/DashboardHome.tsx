@@ -9,7 +9,7 @@ export default function DashboardHome() {
   const { profile } = useAuth()
   const { enrollments, enrolled, completed, assignments, quizzes, loading, error, reload } = useLearningData()
   const navigate = useNavigate()
-  const notifications = useStudentNotifications(true)
+  const notifications = useStudentNotifications()
   const pending = assignments.filter(item => !item.submission)
   const metrics = [
     { label: 'Enrolled courses', value: enrolled.length, path: '/courses' },

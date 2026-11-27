@@ -1,14 +1,15 @@
-import { useCallback, useEffect, useState } from 'react'
+import { createContext, createElement, useCallback, useContext, useEffect, useState, type ReactNode } from 'react'
 import { backend } from './backend'
 import type { StudentNotification } from './types'
+import { notificationAction } from './notificationActions'
 
-const changedEvent = 'skillverse:notifications-changed'
-
-export default function useStudentNotifications(enabled = true) {
+function useStudentNotificationsState(enabled: boolean) {
   const [items, setItems] = useState<StudentNotification[]>([])
   const [loading, setLoading] = useState(enabled)
   const [error, setError] = useState('')
   const [legacy, setLegacy] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [notice, setNotice] = useState('')
   const reload = useCallback(async () => {
     if (!enabled) {
       setItems([])
@@ -44,23 +45,48 @@ export default function useStudentNotifications(enabled = true) {
       setLoading(false)
     }
   }, [enabled])
-  useEffect(() => {
-    void reload()
-    const refresh = () => void reload()
-    window.addEventListener(changedEvent, refresh)
-    return () => window.removeEventListener(changedEvent, refresh)
-  }, [reload])
+  useEffect(() => { void reload() }, [reload])
   const markRead = async (item: StudentNotification) => {
-    setError('')
+    if (busy || loading) return
+    setBusy(true); setError(''); setNotice('')
     try {
       const updated = legacy && item.type === 'announcement'
         ? { ...item, ...(await backend<{ read: boolean }>(`/messages/${encodeURIComponent(item.id)}`, 'PUT', {})) }
         : await backend<StudentNotification>(`/notifications/${item.type}/${encodeURIComponent(item.id)}`, 'PUT', {})
+      if (updated?.read !== true || updated.id !== item.id || updated.type !== item.type) throw new Error('The server did not confirm the read status. Please refresh and try again.')
       setItems(current => current.map(record => record.type === updated.type && record.id === updated.id ? updated : record))
-      window.dispatchEvent(new Event(changedEvent))
+      setNotice('Notification marked as read.')
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : 'Unable to mark notification as read')
-    }
+    } finally { setBusy(false) }
   }
-  return { items, unread: items.filter(item => !item.read).length, loading, error, legacy, reload, markRead }
+  const manage = async (action: 'read' | 'clear' | 'dismiss', item?: StudentNotification) => {
+    if (busy || loading) return
+    setBusy(true); setError(''); setNotice('')
+    try {
+      if (legacy) throw new Error('Notification management requires the current notification API. Refresh after updating the existing SkillVerse Edge Function.')
+      const result = await notificationAction(backend, action, item ? [item] : items)
+      const affected = new Set(result.map(record => `${record.type}:${record.id}`))
+      setItems(current => action !== 'read' ? current.filter(record => !affected.has(`${record.type}:${record.id}`)) : current.map(record => affected.has(`${record.type}:${record.id}`) ? { ...record, read: true } : record))
+      setNotice(action === 'read' ? 'Notifications marked as read.' : action === 'dismiss' ? 'Notification deleted.' : 'Notifications cleared.')
+    } catch (failure) {
+      await reload()
+      setError(failure instanceof Error ? failure.message : 'Unable to manage notifications')
+    } finally { setBusy(false) }
+  }
+  return { items, unread: items.filter(item => !item.read).length, loading, error, legacy, reload, markRead, busy, manage, notice }
+}
+
+type NotificationState = ReturnType<typeof useStudentNotificationsState>
+const NotificationContext = createContext<NotificationState | null>(null)
+
+export function StudentNotificationsProvider({ enabled, children }: { enabled: boolean; children: ReactNode }) {
+  const value = useStudentNotificationsState(enabled)
+  return createElement(NotificationContext.Provider, { value }, children)
+}
+
+export default function useStudentNotifications() {
+  const context = useContext(NotificationContext)
+  if (!context) throw new Error('StudentNotificationsProvider is required')
+  return context
 }

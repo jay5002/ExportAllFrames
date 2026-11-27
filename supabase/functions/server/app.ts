@@ -11,7 +11,7 @@ export type Store = {
   get: (key: string) => Promise<any>;
   set: (key: string, value: any) => Promise<void>;
   insert: (key: string, value: any) => Promise<boolean>;
-  advance: (key: string, expected: number, value: any) => Promise<boolean>;
+  advance: (key: string, expected: number, value: any, removedAt?: string) => Promise<boolean>;
   updateAttempt: (key: string, revision: number, value: any) => Promise<boolean>;
   getByPrefix: (prefix: string) => Promise<any[]>;
 };
@@ -82,6 +82,9 @@ function assessmentStatus(value: unknown) {
   return value as "Draft" | "Published";
 }
 const isPublished = (item: RecordData) => (item.status ?? "Published") === "Published";
+const isArchived = (item: RecordData) => typeof item.archivedAt === "string" && !!item.archivedAt;
+const isAvailable = (item: RecordData) => isPublished(item) && !isArchived(item);
+const activeEnrollment = (item: RecordData) => !item.removedAt;
 function assignmentDetails(body: RecordData, current: RecordData = {}) {
   const dueDate = text(body.dueDate ?? current.dueDate, 40);
   if (!Number.isFinite(Date.parse(dueDate))) fail(400, "Enter a valid deadline");
@@ -107,7 +110,7 @@ function quizDetails(body: RecordData, current: RecordData = {}) {
 }
 const publicQuestions = (questions: RecordData[]) => questions.map(({ answer: _answer, ...question }) => question);
 const publicAttempt = ({ questions: _questions, ...attempt }: RecordData) => attempt;
-const initials = (name: string) => name.split(/\s+/).slice(0, 2).map(part => part[0]).join("").toUpperCase();
+const initials = (name: string) => String(name || "Learner").split(/\s+/).slice(0, 2).map(part => part[0]).join("").toUpperCase();
 
 export function createApp({ store, authenticate, register }: Dependencies) {
   const app = new Hono<{ Variables: { profile: Profile } }>();
@@ -118,6 +121,11 @@ export function createApp({ store, authenticate, register }: Dependencies) {
   const instructor = (c: Context) => {
     const user = profile(c);
     if (user.role !== "instructor") fail(403, "An instructor account is required");
+    return user;
+  };
+  const student = (c: Context) => {
+    const user = profile(c);
+    if (user.role !== "student") fail(403, "A student account is required");
     return user;
   };
   async function courseFor(id: string) {
@@ -131,12 +139,24 @@ export function createApp({ store, authenticate, register }: Dependencies) {
     if (course.instructorId !== user.id) fail(403, "You can only manage your own courses");
     return course;
   }
+  async function activeOwnedCourse(c: Context, id: string) {
+    const course = await ownedCourse(c, id);
+    if (isArchived(course)) fail(409, "Restore this archived course before making changes");
+    return course;
+  }
   async function enrollment(c: Context, courseId: string) {
-    return get("enrollment", `${profile(c).id}:${courseId}`);
+    const saved = await get("enrollment", `${profile(c).id}:${courseId}`);
+    return saved && activeEnrollment(saved) ? saved : undefined;
   }
   async function learnerCourse(c: Context, courseId: string) {
     const course = await courseFor(courseId);
-    if (course.instructorId !== profile(c).id && (course.status !== "Published" || !await enrollment(c, courseId))) fail(403, "Enroll in this published course first");
+    const user = profile(c);
+    if (user.role === "instructor") {
+      if (course.instructorId !== user.id) fail(403, "You can only access your own course");
+      return course;
+    }
+    student(c);
+    if (!isAvailable(course) || !await enrollment(c, courseId)) fail(403, "Enroll in this published course first");
     return course;
   }
   async function accessibleQuiz(c: Context, id: string) {
@@ -169,10 +189,12 @@ export function createApp({ store, authenticate, register }: Dependencies) {
     const user = profile(c);
     const enrolled = await store.getByPrefix(`${root}enrollment:${user.id}:`);
     const courses = await list("course");
-    const allowed = new Set(enrolled.map(item => item.courseId));
+    const allowed = new Set(enrolled.filter(activeEnrollment).map(item => item.courseId));
     const teachers = new Set(courses.filter(item => allowed.has(item.id)).map(item => item.instructorId));
     const messages = (await list("message")).filter(item =>
-      item.instructorId === user.id || (item.courseId ? allowed.has(item.courseId) : teachers.has(item.instructorId)));
+      item.instructorId === user.id || (Array.isArray(item.recipientIds)
+        ? item.recipientIds.includes(user.id)
+        : item.courseId ? allowed.has(item.courseId) : teachers.has(item.instructorId)));
     return Promise.all(messages.map(async item => ({ ...item, read: !!await get("read", `${user.id}:${item.id}`) })));
   }
   async function studentNotifications(c: Context) {
@@ -181,8 +203,9 @@ export function createApp({ store, authenticate, register }: Dependencies) {
     const [messages, enrollments, courses, assignments, submissions] = await Promise.all([
       visibleMessages(c), store.getByPrefix(`${root}enrollment:${user.id}:`), list("course"), list("assignment"), list("submission"),
     ]);
-    const enrolled = new Set(enrollments.map(item => item.courseId));
-    const publishedCourses = new Set(courses.filter(item => item.status === "Published" && enrolled.has(item.id)).map(item => item.id));
+    const enrolled = new Set(enrollments.filter(activeEnrollment).map(item => item.courseId));
+    const courseMap = new Map(courses.map(item => [item.id, item]));
+    const publishedCourses = new Set(courses.filter(item => isAvailable(item) && enrolled.has(item.id)).map(item => item.id));
     const visibleAssignments = assignments.filter(item => isPublished(item) && publishedCourses.has(item.courseId));
     const ownSubmissions = submissions.filter(item => item.studentId === user.id);
     const notificationRead = async (type: string, id: string) => !!await get("notificationRead", `${user.id}:${type}:${id}`);
@@ -193,17 +216,18 @@ export function createApp({ store, authenticate, register }: Dependencies) {
     })));
     const assignmentUpdates = await Promise.all(visibleAssignments.map(async item => ({
       id: item.id, type: "assignment", title: `Assignment available: ${item.title}`,
-      body: `${item.course} · Due ${item.dueDate}`, context: item.course,
-      occurredAt: item.publishedAt || item.createdAt || item.dueDate, href: "/assignments",
+      body: `${courseMap.get(item.courseId)?.name ?? item.course} · Due ${item.dueDate}`, context: courseMap.get(item.courseId)?.name ?? item.course,
+      occurredAt: item.publishedAt || item.createdAt || courseMap.get(item.courseId)?.createdAt || item.dueDate, href: "/assignments",
       read: await notificationRead("assignment", item.id),
     })));
     const grades = await Promise.all(ownSubmissions.filter(item => item.status === "Graded").map(async item => ({
       id: item.id, type: "grade", title: `${item.assignment} graded`,
-      body: `${item.score}/100${item.feedback ? ` · ${item.feedback}` : ""}`, context: item.course,
+      body: `${item.score}/100${item.feedback ? ` · ${item.feedback}` : ""}`, context: courseMap.get(item.courseId)?.name ?? item.course,
       occurredAt: item.gradedAt || item.submitted, href: "/assignments",
       read: await notificationRead("grade", item.id),
     })));
-    return [...announcements, ...assignmentUpdates, ...grades]
+    const dismissed = new Set((await store.getByPrefix(`${root}notificationDismissed:${user.id}:`)).map(item => `${item.type}:${item.id}`));
+    return [...announcements, ...assignmentUpdates, ...grades].filter(item => !dismissed.has(`${item.type}:${item.id}`))
       .sort((a, b) => String(b.occurredAt).localeCompare(String(a.occurredAt)));
   }
 
@@ -219,7 +243,7 @@ export function createApp({ store, authenticate, register }: Dependencies) {
     return c.json({ error: "The server could not complete this request. Please retry." }, 500);
   });
   app.notFound(c => c.json({ error: "API endpoint not found. Check the deployed SkillVerse server version." }, 404));
-  app.get(`${prefix}/health`, c => c.json({ status: "ok", version: "2.1.0", authentication: true, capabilities: ["assessment-management-v1", "student-notifications-v1"] }));
+  app.get(`${prefix}/health`, c => c.json({ status: "ok", version: "2.2.0", authentication: true, capabilities: ["assessment-management-v1", "student-notifications-v1", "course-archive-v1", "notification-management-v1", "enrollment-removal-v1"] }));
 
   app.post(`${prefix}/auth/register`, async c => {
     const body = await bodyFor(c);
@@ -266,13 +290,19 @@ export function createApp({ store, authenticate, register }: Dependencies) {
 
   app.get(`${prefix}/workspace`, async c => {
     const user = profile(c);
-    const teaching = user.role === "instructor" && c.req.query("view") !== "learning";
-    const [allCourses, allEnrollments, allSubmissions] = await Promise.all([list("course"), list("enrollment"), list("submission")]);
-    const courses = allCourses.filter(item => teaching ? item.instructorId === user.id : item.status === "Published");
+    const teaching = user.role === "instructor";
+    const [allCourses, allEnrollments, allSubmissions, profiles] = await Promise.all([list("course"), list("enrollment"), list("submission"), list("profile")]);
+    const names = new Map(profiles.map(item => [item.id, item.name]));
+    const courseMap = new Map(allCourses.map(item => [item.id, item]));
+    const courses = allCourses.filter(item => teaching ? item.instructorId === user.id : isAvailable(item));
     const owned = new Set(allCourses.filter(item => item.instructorId === user.id).map(item => item.id));
-    const submissions = allSubmissions.filter(item => teaching ? owned.has(item.courseId) : item.studentId === user.id);
+    const submissions = allSubmissions.filter(item => teaching ? owned.has(item.courseId) : item.studentId === user.id).map(item => ({
+      ...item, course: courseMap.get(item.courseId)?.name ?? item.course,
+      student: names.get(item.studentId) ?? item.student,
+      initials: initials(names.get(item.studentId) ?? item.student),
+    }));
     const students = teaching ? allEnrollments.filter(item => owned.has(item.courseId)).map(item => ({
-      id: `${item.studentId}:${item.courseId}`, studentId: item.studentId, courseId: item.courseId, name: item.student, initials: initials(item.student),
+      id: `${item.studentId}:${item.courseId}`, studentId: item.studentId, courseId: item.courseId, name: names.get(item.studentId) ?? item.student, initials: initials(names.get(item.studentId) ?? item.student),
       course: allCourses.find(course => course.id === item.courseId)?.name,
       progress: Math.round(item.completed / (allCourses.find(course => course.id === item.courseId)?.lessons || 1) * 100),
       lastActive: new Date(item.updatedAt).toLocaleDateString(), enrolledAt: item.enrolledAt,
@@ -280,7 +310,7 @@ export function createApp({ store, authenticate, register }: Dependencies) {
     return c.json({
       courses: courses.map(course => {
         const enrolled = allEnrollments.filter(item => item.courseId === course.id);
-        return { ...course, students: enrolled.length, completion: enrolled.length ? Math.round(enrolled.reduce((sum, item) => sum + item.completed / course.lessons * 100, 0) / enrolled.length) : 0 };
+        return { ...course, instructor: names.get(course.instructorId) ?? course.instructor, students: enrolled.length, completion: enrolled.length ? Math.round(enrolled.reduce((sum, item) => sum + item.completed / course.lessons * 100, 0) / enrolled.length) : 0 };
       }), submissions, students,
     });
   });
@@ -298,6 +328,18 @@ export function createApp({ store, authenticate, register }: Dependencies) {
   app.put(`${prefix}/courses/:id`, async c => {
     const course = await ownedCourse(c, c.req.param("id"));
     const body = await bodyFor(c);
+    if (body.archived !== undefined && typeof body.archived !== "boolean") fail(400, "Archived must be true or false");
+    if (typeof body.archived === "boolean") {
+      if (Object.keys(body).some(key => key !== "archived")) fail(400, "Archive or restore separately from other course changes");
+      // Change only lifecycle metadata, never curriculum, enrollment, or assessment records.
+      const { archivedAt, archivedBy, ...details } = course;
+      const updated = body.archived
+        ? { ...details, status: "Draft", archivedAt: archivedAt || new Date().toISOString(), archivedBy: archivedBy || profile(c).id }
+        : { ...details, status: "Draft" };
+      await put("course", course.id, updated);
+      return c.json(updated);
+    }
+    if (body.status === "Published" && isArchived(course)) fail(409, "Restore this archived course before publishing");
     const status = body.status ?? course.status;
     if (!["Draft", "Published"].includes(status)) fail(400, "Invalid course status");
     const lessons = await get("lessons", course.id) || [];
@@ -315,7 +357,7 @@ export function createApp({ store, authenticate, register }: Dependencies) {
     return c.json(await get("lessons", course.id) || []);
   });
   app.put(`${prefix}/courses/:id/lessons`, async c => {
-    const course = await ownedCourse(c, c.req.param("id"));
+    const course = await activeOwnedCourse(c, c.req.param("id"));
     const body = await bodyFor(c);
     if (!Array.isArray(body.lessons) || body.lessons.length !== course.lessons) fail(400, `Provide exactly ${course.lessons} lessons`);
     const lessons = body.lessons.map((value: unknown, index: number) => {
@@ -329,19 +371,32 @@ export function createApp({ store, authenticate, register }: Dependencies) {
     await put("lessons", course.id, lessons);
     return c.json(lessons);
   });
-  app.get(`${prefix}/enrollments`, async c => c.json(await store.getByPrefix(`${root}enrollment:${profile(c).id}:`)));
+  app.get(`${prefix}/enrollments`, async c => c.json((await store.getByPrefix(`${root}enrollment:${student(c).id}:`)).filter(activeEnrollment)));
   app.put(`${prefix}/enrollments/:id`, async c => {
-    const user = profile(c);
+    const user = student(c);
     const course = await courseFor(c.req.param("id"));
-    if (course.status !== "Published") fail(404, "Published course not found");
     const body = await bodyFor(c);
+    const key = `${root}enrollment:${user.id}:${course.id}`;
+    const savedEnrollment = await store.get(key);
+    if (body.action === "remove") {
+      if (!savedEnrollment) fail(404, "Enrollment not found");
+      const removed = { ...savedEnrollment, removedAt: savedEnrollment.removedAt || new Date().toISOString() };
+      if (!await store.advance(key, savedEnrollment.completed, removed, savedEnrollment.removedAt)) fail(409, "Your enrollment changed. Refresh and try again.");
+      return c.json(removed);
+    }
+    if (!isAvailable(course)) fail(404, "Published course not found");
+    if (body.action === "enroll" && savedEnrollment?.removedAt) {
+      const { removedAt: _removedAt, ...restored } = savedEnrollment;
+      if (!await store.advance(key, savedEnrollment.completed, restored, savedEnrollment.removedAt)) fail(409, "Your enrollment changed. Refresh and try again.");
+      return c.json(restored);
+    }
+    if (savedEnrollment?.removedAt) fail(403, "Re-enroll before recording progress");
     const completed = integer(body.completed, 0, course.lessons);
     const current = await enrollment(c, course.id);
     if (!current && completed !== 0) fail(400, "Enroll before recording lesson progress");
     if (current && completed !== current.completed && completed !== current.completed + 1) fail(400, "Complete lessons in order");
     const now = new Date().toISOString();
     const record = { courseId: course.id, studentId: user.id, student: user.name, completed, ...(current ? current.enrolledAt && { enrolledAt: current.enrolledAt } : { enrolledAt: now }), updatedAt: now };
-    const key = `${root}enrollment:${user.id}:${course.id}`;
     const saved = current ? await store.advance(key, current.completed, record) : await store.insert(key, record);
     if (!saved) fail(409, "Your progress changed in another session. Refresh and try again.");
     return c.json(record);
@@ -349,16 +404,22 @@ export function createApp({ store, authenticate, register }: Dependencies) {
 
   app.get(`${prefix}/assignments`, async c => {
     const user = profile(c);
-    const enrolled = new Set((await store.getByPrefix(`${root}enrollment:${user.id}:`)).map(item => item.courseId));
-    const published = new Set((await list("course")).filter(item => item.status === "Published").map(item => item.id));
-    const submissions = await list("submission");
+    const enrolled = new Set((await store.getByPrefix(`${root}enrollment:${user.id}:`)).filter(activeEnrollment).map(item => item.courseId));
+    const [courses, submissions, profiles] = await Promise.all([list("course"), list("submission"), list("profile")]);
+    const courseMap = new Map(courses.map(item => [item.id, item]));
+    const names = new Map(profiles.map(item => [item.id, item.name]));
+    const published = new Set(courses.filter(isAvailable).map(item => item.id));
     return c.json((await list("assignment")).filter(item => item.instructorId === user.id || isPublished(item) && enrolled.has(item.courseId) && published.has(item.courseId)).map(item => ({
-      ...item, submission: submissions.find(sub => sub.assignmentId === item.id && sub.studentId === user.id) || null,
+      ...item, course: courseMap.get(item.courseId)?.name ?? item.course,
+      submission: (() => {
+        const submission = submissions.find(sub => sub.assignmentId === item.id && sub.studentId === user.id);
+        return submission ? { ...submission, course: courseMap.get(submission.courseId)?.name ?? submission.course, student: names.get(submission.studentId) ?? submission.student } : null;
+      })(),
     })));
   });
   app.post(`${prefix}/assignments`, async c => {
     const body = await bodyFor(c);
-    const course = await ownedCourse(c, text(body.courseId, 100));
+    const course = await activeOwnedCourse(c, text(body.courseId, 100));
     const details = assignmentDetails(body);
     const now = new Date().toISOString();
     const item = { id: crypto.randomUUID(), courseId: course.id, course: course.name, instructorId: profile(c).id, ...details, createdAt: now, ...(details.status === "Published" ? { publishedAt: now } : {}) };
@@ -366,7 +427,7 @@ export function createApp({ store, authenticate, register }: Dependencies) {
     return c.json(item, 201);
   });
   app.post(`${prefix}/assignments/:id/submit`, async c => {
-    const user = profile(c);
+    const user = student(c);
     const assignment = await get("assignment", c.req.param("id"));
     if (!assignment || !isPublished(assignment)) fail(404, "Published assignment not found");
     await learnerCourse(c, assignment.courseId);
@@ -398,24 +459,27 @@ export function createApp({ store, authenticate, register }: Dependencies) {
   });
   app.post(`${prefix}/quizzes`, async c => {
     const body = await bodyFor(c);
-    const course = await ownedCourse(c, text(body.courseId, 100));
+    const course = await activeOwnedCourse(c, text(body.courseId, 100));
     const quiz = { id: crypto.randomUUID(), instructorId: profile(c).id, courseId: course.id, course: course.name, ...quizDetails(body) };
     await put("quiz", quiz.id, quiz);
     return c.json({ id: quiz.id }, 201);
   });
   app.get(`${prefix}/quizzes`, async c => {
     const user = profile(c);
-    const enrolled = new Set((await store.getByPrefix(`${root}enrollment:${user.id}:`)).map(item => item.courseId));
-    const published = new Set((await list("course")).filter(item => item.status === "Published").map(item => item.id));
+    const enrolled = new Set((await store.getByPrefix(`${root}enrollment:${user.id}:`)).filter(activeEnrollment).map(item => item.courseId));
+    const courses = await list("course");
+    const courseMap = new Map(courses.map(item => [item.id, item]));
+    const published = new Set(courses.filter(isAvailable).map(item => item.id));
     const attempts = await settleExpiredAttempts(await store.getByPrefix(`${root}attempt:${user.id}:`));
     return c.json((await list("quiz")).filter(item => item.instructorId === user.id || isPublished(item) && enrolled.has(item.courseId) && published.has(item.courseId)).map(quiz => ({
-      ...quiz, questions: publicQuestions(quiz.questions),
+      ...quiz, course: courseMap.get(quiz.courseId)?.name ?? quiz.course, questions: publicQuestions(quiz.questions),
       attempts: attempts.filter(item => item.quizId === quiz.id && item.status !== "InProgress").length,
       bestScore: attempts.filter(item => item.quizId === quiz.id && item.status !== "InProgress").reduce((best, item) => Math.max(best, item.score), 0),
       inProgress: attempts.some(item => item.quizId === quiz.id && item.status === "InProgress"),
     })));
   });
   app.post(`${prefix}/quizzes/:id/start`, async c => {
+    student(c);
     const quiz = await accessibleQuiz(c, c.req.param("id"));
     const user = profile(c);
     const existing = (await store.getByPrefix(`${root}attempt:${user.id}:${quiz.id}:`)).find(item => item.status === "InProgress");
@@ -433,6 +497,7 @@ export function createApp({ store, authenticate, register }: Dependencies) {
     return c.json({ ...publicAttempt(attempt), questions: publicQuestions(attempt.questions), serverTime: new Date().toISOString() });
   });
   app.put(`${prefix}/quizzes/:id/attempts/:attemptId`, async c => {
+    student(c);
     const quiz = await accessibleQuiz(c, c.req.param("id"));
     const key = `${root}attempt:${profile(c).id}:${quiz.id}:${c.req.param("attemptId")}`;
     const attempt = await store.get(key);
@@ -447,6 +512,7 @@ export function createApp({ store, authenticate, register }: Dependencies) {
     return c.json(publicAttempt(updated));
   });
   app.post(`${prefix}/quizzes/:id/attempts`, async c => {
+    student(c);
     const quiz = await accessibleQuiz(c, c.req.param("id"));
     const body = await bodyFor(c);
     if (body.attemptId !== undefined) {
@@ -479,6 +545,7 @@ export function createApp({ store, authenticate, register }: Dependencies) {
       list("course"), list("assignment"), list("quiz"), list("submission"), list("attempt"), list("enrollment"), list("profile"),
     ]);
     const courses = new Set(allCourses.filter(item => item.instructorId === user.id).map(item => item.id));
+    const courseNames = new Map(allCourses.map(item => [item.id, item.name]));
     const ownedQuizzes = quizzes.filter(item => courses.has(item.courseId));
     const quizIds = new Set(ownedQuizzes.map(item => item.id));
     const names = new Map<string, string>();
@@ -486,18 +553,23 @@ export function createApp({ store, authenticate, register }: Dependencies) {
     for (const item of profiles) if (item.id && item.name) names.set(item.id, item.name);
     return c.json({
       capability: "assessment-management-v1",
-      assignments: assignments.filter(item => courses.has(item.courseId)), quizzes: ownedQuizzes,
-      submissions: submissions.filter(item => courses.has(item.courseId)),
+      assignments: assignments.filter(item => courses.has(item.courseId)).map(item => ({ ...item, course: courseNames.get(item.courseId) ?? item.course })),
+      quizzes: ownedQuizzes.map(item => ({ ...item, course: courseNames.get(item.courseId) ?? item.course })),
+      submissions: submissions.filter(item => courses.has(item.courseId)).map(item => ({
+        ...item, course: courseNames.get(item.courseId) ?? item.course,
+        student: names.get(item.studentId) ?? item.student,
+        initials: initials(names.get(item.studentId) ?? item.student),
+      })),
       attempts: (await settleExpiredAttempts(attempts.filter(item => quizIds.has(item.quizId)))).map(item => ({
         ...publicAttempt(item),
-        student: item.student ?? names.get(item.studentId),
+        student: names.get(item.studentId) ?? item.student,
       })),
     });
   });
   app.put(`${prefix}/assignments/:id`, async c => {
     const item = await get("assignment", c.req.param("id"));
     if (!item) fail(404, "Assignment not found");
-    await ownedCourse(c, item.courseId);
+    await activeOwnedCourse(c, item.courseId);
     const body = await bodyFor(c);
     if (body.courseId !== undefined && body.courseId !== item.courseId) fail(400, "An existing assessment cannot be moved to another course");
     const details = assignmentDetails(body, item);
@@ -509,7 +581,7 @@ export function createApp({ store, authenticate, register }: Dependencies) {
   app.put(`${prefix}/quizzes/:id`, async c => {
     const item = await get("quiz", c.req.param("id"));
     if (!item) fail(404, "Quiz not found");
-    await ownedCourse(c, item.courseId);
+    await activeOwnedCourse(c, item.courseId);
     const body = await bodyFor(c);
     if (body.courseId !== undefined && body.courseId !== item.courseId) fail(400, "An existing assessment cannot be moved to another course");
     const details = quizDetails(body, item);
@@ -551,10 +623,29 @@ export function createApp({ store, authenticate, register }: Dependencies) {
     const user = instructor(c);
     const body = await bodyFor(c);
     const audience = text(body.audience, 160);
-    const course = audience === "all" ? null : (await list("course")).find(item => item.instructorId === user.id && item.id === audience && item.status === "Published");
+    const [courses, enrollments, profiles] = await Promise.all([list("course"), list("enrollment"), list("profile")]);
+    const owned = courses.filter(item => item.instructorId === user.id && item.status === "Published");
+    const course = audience === "all" ? null : owned.find(item => item.id === audience);
     if (audience !== "all" && !course) fail(400, "Select one of your published courses");
-    const message = { id: crypto.randomUUID(), instructorId: user.id, author: user.name, courseId: course?.id || null, audience: course?.name || "all", body: text(body.body, 4000), createdAt: new Date().toISOString(), read: false };
-    await put("message", message.id, message);
+    const courseIds = new Set(course ? [course.id] : owned.map(item => item.id));
+    const roles = new Map(profiles.map(item => [item.id, item.role]));
+    const recipientIds = [...new Set(enrollments.filter(item =>
+      activeEnrollment(item) && courseIds.has(item.courseId) && item.studentId !== user.id && roles.get(item.studentId) !== "instructor"
+    ).map(item => item.studentId))];
+    if (!recipientIds.length) fail(400, course ? "This course has no enrolled students" : "You have no active enrolled students to message");
+    const requestId = body.clientRequestId === undefined ? crypto.randomUUID() : text(body.clientRequestId, 100);
+    if (!/^[a-zA-Z0-9_-]{8,100}$/.test(requestId)) fail(400, "Invalid message request ID");
+    const id = `${user.id}:${requestId}`;
+    const message = {
+      id, instructorId: user.id, author: user.name, courseId: course?.id || null,
+      audience: course?.name || "all", body: text(body.body, 4000), createdAt: new Date().toISOString(),
+      recipientIds, recipientCount: recipientIds.length, read: false,
+    };
+    if (!await store.insert(`${root}message:${message.id}`, message)) {
+      const existing = await get("message", message.id);
+      if (!existing || existing.instructorId !== user.id) fail(409, "Unable to confirm this announcement");
+      return c.json(existing);
+    }
     return c.json(message, 201);
   });
   app.put(`${prefix}/messages/:id`, async c => {
@@ -564,6 +655,20 @@ export function createApp({ store, authenticate, register }: Dependencies) {
     return c.json({ ...message, read: true });
   });
   app.get(`${prefix}/notifications`, async c => c.json(await studentNotifications(c)));
+  app.put(`${prefix}/notifications/manage`, async c => {
+    const user = student(c);
+    const body = await bodyFor(c);
+    if (!["clear", "read"].includes(body.action)) fail(400, "Choose clear or read");
+    const items = await studentNotifications(c);
+    for (const item of items) {
+      if (body.action === "clear") await put("notificationDismissed", `${user.id}:${item.type}:${item.id}`, { type: item.type, id: item.id, dismissedAt: new Date().toISOString() });
+      else {
+        await put("notificationRead", `${user.id}:${item.type}:${item.id}`, { read: true, readAt: new Date().toISOString() });
+        if (item.type === "announcement") await put("read", `${user.id}:${item.id}`, { read: true });
+      }
+    }
+    return c.json({ action: body.action, affected: items.map(item => ({ type: item.type, id: item.id })) });
+  });
   app.put(`${prefix}/notifications/:type/:id`, async c => {
     const user = profile(c);
     if (user.role !== "student") fail(403, "A student account is required");
@@ -573,6 +678,12 @@ export function createApp({ store, authenticate, register }: Dependencies) {
     const notifications = await studentNotifications(c);
     const item = notifications.find(notification => notification.type === type && notification.id === id);
     if (!item) fail(404, "Notification not found");
+    const body = await bodyFor(c);
+    if (body.action === "dismiss") {
+      await put("notificationDismissed", `${user.id}:${type}:${id}`, { type, id, dismissedAt: new Date().toISOString() });
+      return c.json({ ...item, dismissed: true });
+    }
+    if (body.action !== undefined && body.action !== "read") fail(400, "Choose read or dismiss");
     await put("notificationRead", `${user.id}:${type}:${id}`, { read: true, readAt: new Date().toISOString() });
     if (type === "announcement") await put("read", `${user.id}:${id}`, { read: true });
     return c.json({ ...item, read: true });

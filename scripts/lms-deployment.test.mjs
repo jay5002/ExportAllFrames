@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { deploymentArguments, hasDeploymentToken, inspectEntrypoint } from "./lms-deployment.mjs";
+import { deploymentArguments, expectedApiVersion, hasDeploymentToken, inspectEntrypoint, isExpectedHealth } from "./lms-deployment.mjs";
 
 test("the actual server entrypoint wires the LMS factory, store, and HTTP handler", async () => {
   inspectEntrypoint(await readFile(new URL("../supabase/functions/server/main.ts", import.meta.url), "utf8"));
@@ -33,4 +33,10 @@ test("the command deploys only the configured function using the supported API b
     "--project-ref", "gisavxdkolkzulcxgmul", "--use-api", "--no-verify-jwt"]);
   assert.ok(!args.includes("--prune"));
   assert.ok(!args.includes("db"));
+});
+
+test("live verification requires the current archive-capable API contract", () => {
+  assert.equal(expectedApiVersion, "2.2.0");
+  assert.equal(isExpectedHealth({ version: "2.2.0", authentication: true, capabilities: ["course-archive-v1"] }), true);
+  assert.equal(isExpectedHealth({ version: "2.1.0", authentication: true, capabilities: ["assessment-management-v1"] }), false);
 });

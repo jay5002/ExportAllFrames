@@ -7,6 +7,11 @@ import ts from "typescript";
 const root = new URL("../", import.meta.url);
 const slug = "make-server-6593f319";
 const cliVersion = "2.122.0";
+export const expectedApiVersion = "2.2.0";
+export function isExpectedHealth(body) {
+  return body?.version === expectedApiVersion && body?.authentication === true &&
+    Array.isArray(body.capabilities) && body.capabilities.includes("course-archive-v1");
+}
 
 export function inspectEntrypoint(source) {
   const tree = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -75,8 +80,8 @@ async function verifyLive({ projectRef, publicKey }) {
   }
   console.log(`Live API: ${base}`);
   const headers = { Authorization: `Bearer ${publicKey}` };
-  await check("LMS health reports API 2.1.0 (instructor, sample-course and assessment routes)", "/health", { headers }, (response, body) =>
-    response.status === 200 && body?.version === "2.1.0" && body?.authentication === true);
+  await check(`LMS health reports API ${expectedApiVersion} with course archive support`, "/health", { headers }, (response, body) =>
+    response.status === 200 && isExpectedHealth(body));
   const unauthorized = (response, body) => response.status === 401 && typeof body?.error === "string";
   await check("missing credentials must be rejected by the application", "/auth/me", {}, unauthorized);
   await check("public key is not a signed-in user", "/auth/me", { headers }, unauthorized);

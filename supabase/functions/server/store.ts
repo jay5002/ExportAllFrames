@@ -19,8 +19,9 @@ export function createStore(client: SupabaseClient): Store {
       if (error) throw error;
       return true;
     },
-    async advance(key, expected, value) {
-      const { data, error } = await client.from(table).update({ value }).eq("key", key).eq("value->>completed", String(expected)).select("key");
+    async advance(key, expected, value, removedAt) {
+      const query = client.from(table).update({ value }).eq("key", key).eq("value->>completed", String(expected));
+      const { data, error } = await (removedAt ? query.eq("value->>removedAt", removedAt) : query.is("value->>removedAt", null)).select("key");
       if (error) throw error;
       return !!data?.length;
     },

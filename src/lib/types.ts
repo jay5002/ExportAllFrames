@@ -1,5 +1,5 @@
 export type Profile = { id: string; name: string; role: 'student' | 'instructor' }
-export type Course = { id: string; name: string; description: string; instructor: string; category?: string; difficulty?: string; duration?: string; thumbnail?: string; lessons: number; status: 'Draft' | 'Published'; students: number; completion: number }
+export type Course = { id: string; name: string; description: string; instructor: string; category?: string; difficulty?: string; duration?: string; thumbnail?: string; lessons: number; status: 'Draft' | 'Published'; archivedAt?: string; students: number; completion: number }
 export type Lesson = { id: string; title: string; content: string; videoUrl: string; module?: string; description?: string }
 export type Enrollment = { courseId: string; completed: number; updatedAt: string; enrolledAt?: string }
 export type Submission = { id: string; assignmentId: string; assignment: string; student: string; initials: string; course: string; courseId?: string; studentId?: string; content: string; status: 'Pending' | 'Graded'; score?: number; marks?: number; maxMarks?: number; feedback?: string; submitted: string }

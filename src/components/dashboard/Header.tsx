@@ -13,6 +13,7 @@ interface HeaderProps {
   onRoleChange?: (role: AccountRole) => void
   canTeach?: boolean
   onSignOut?: () => void
+  onMenu?: () => void
 }
 
 export type AccountRole = "student" | "instructor"
@@ -23,26 +24,26 @@ export default function Header({
   onRoleChange,
   canTeach = false,
   onSignOut,
+  onMenu,
 }: HeaderProps) {
   const navigate = useNavigate()
   const [searchCourses, setSearchCourses] = useState<Course[]>([])
   const [query, setQuery] = useState("")
   const [focused, setFocused] = useState(false)
   const [accountOpen, setAccountOpen] = useState(false)
+  const [searchLoaded, setSearchLoaded] = useState(false)
   const accountRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
-    let active = true
-    void backend<{ courses: Course[] }>(
-      activeRole === "instructor" ? "/workspace" : "/workspace?view=learning",
-    )
-      .then((data) => {
-        if (active) setSearchCourses(data.courses)
-      })
-      .catch(() => {})
-    return () => {
-      active = false
-    }
+    setSearchCourses([])
+    setSearchLoaded(false)
   }, [activeRole])
+  const loadSearch = () => {
+    if (searchLoaded) return
+    setSearchLoaded(true)
+    void backend<{ courses: Course[] }>(activeRole === "instructor" ? "/workspace" : "/workspace?view=learning")
+      .then(data => setSearchCourses(data.courses))
+      .catch(() => setSearchLoaded(false))
+  }
 
   useEffect(() => {
     const handleClick = (e: MouseEvent) => {
@@ -101,6 +102,9 @@ export default function Header({
         position: "relative",
       }}
     >
+      <button className="sv-mobile-menu" type="button" aria-label="Open navigation" onClick={onMenu}>
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16" /></svg>
+      </button>
       {/* Search */}
       <div style={{ flex: 1, maxWidth: 400, position: "relative" }}>
         <div
@@ -123,7 +127,7 @@ export default function Header({
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            onFocus={() => setFocused(true)}
+            onFocus={() => { setFocused(true); loadSearch() }}
             onBlur={() => setTimeout(() => setFocused(false), 150)}
             placeholder="Search courses…"
             aria-label="Search courses"
@@ -427,8 +431,9 @@ export default function Header({
             {/* Divider + actions */}
             <div style={{ borderTop: `1px solid ${t.cardBorder}` }}>
               {[
-                { label: "Switch account", danger: false },
-                { label: "Sign Out", danger: true },
+                { label: "Account settings", danger: false, action: () => navigate("/profile") },
+                { label: "Switch account", danger: false, action: onSignOut },
+                { label: "Sign Out", danger: true, action: onSignOut },
               ].map((item) => (
                 <div
                   key={item.label}
@@ -436,12 +441,12 @@ export default function Header({
                   tabIndex={0}
                   onClick={() => {
                     setAccountOpen(false)
-                    onSignOut?.()
+                    item.action?.()
                   }}
                   onKeyDown={(event) => {
                     if (event.key === "Enter") {
                       setAccountOpen(false)
-                      onSignOut?.()
+                      item.action?.()
                     }
                   }}
                   style={{
